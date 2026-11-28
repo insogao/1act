@@ -352,6 +352,14 @@ final class MacComputerUseEngine: @unchecked Sendable {
     var windows = orderedWindows(axApp)
     var modalFrameForCapture: CGRect?
     var noWindowReason: String?
+    var restoreNote: String?
+    // Only minimized windows: restore one in the background (AXMinimized=false keeps the app
+    // inactive and the window behind the current front window on macOS 26), then treat it as a
+    // normal visible window so screenshots, sheets and routed input work.
+    if let first = windows.first, isMinimized(first), restoreWindowInBackground(first, app: app) {
+      restoreNote = restoredNoteText(app: app)
+      windows = orderedWindows(axApp)
+    }
     // Keep the selected background window consistent across AX, input and capture.
     if let selected = targetWindows[bundleId],
        let i = windows.firstIndex(where: { CFEqual($0, selected) }),
@@ -362,6 +370,7 @@ final class MacComputerUseEngine: @unchecked Sendable {
     targetWindows[bundleId] = windows.first
     ensurePipForApp(app)
 
+    if let note = restoreNote { lines.append(note) }
     if windows.isEmpty {
       let minimized = axElements(axApp, kAXWindowsAttribute).filter { axBool($0, kAXMinimizedAttribute) == true }
       if minimized.isEmpty {
@@ -1227,6 +1236,43 @@ final class MacComputerUseEngine: @unchecked Sendable {
     guard AXUIElementCopyActionNames(el, &arr) == .success, let names = arr as? [String] else { return [] }
     return names
   }
+  private var frontBeforeRestore: pid_t?
+
+  /// Un-minimizes a window without activating its app. Returns true once it is no longer minimized.
+  private func restoreWindowInBackground(_ window: AXUIElement, app: NSRunningApplication) -> Bool {
+    frontBeforeRestore = NSWorkspace.shared.frontmostApplication?.processIdentifier
+    guard AXUIElementSetAttributeValue(window, kAXMinimizedAttribute as CFString, kCFBooleanFalse) == .success else { return false }
+    var restored = false
+    for _ in 0..<40 {  // the Dock animation takes ~0.3-0.6 s
+      if !isMinimized(window), windowID(window, pid: app.processIdentifier) != nil {
+        restored = true
+        break
+      }
+      usleep(25_000)
+    }
+    if !restored { restored = !isMinimized(window) }
+    // The restored window may be ordered above other apps (observed on macOS 26) even though its
+    // app stays inactive. Re-raise the already-front app's windows, bottom-up to keep their order,
+    // so the target ends up behind again. This acts only on the app the user is already using.
+    if restored, let frontPid = frontBeforeRestore, frontPid != app.processIdentifier,
+       frontPid != ProcessInfo.processInfo.processIdentifier {
+      usleep(80_000)
+      let frontWindows = axElements(AXUIElementCreateApplication(frontPid), kAXWindowsAttribute)
+        .filter { !isMinimized($0) }
+      for w in frontWindows.reversed() { AXUIElementPerformAction(w, kAXRaiseAction as CFString) }
+      usleep(60_000)
+    }
+    return restored
+  }
+
+  private func restoredNoteText(app: NSRunningApplication) -> String {
+    let front = NSWorkspace.shared.frontmostApplication?.processIdentifier
+    if front == app.processIdentifier && frontBeforeRestore != app.processIdentifier {
+      return "  (restored a minimized window from the Dock, but \(app.localizedName ?? "the app") became the frontmost app — report this as a foreground intrusion)"
+    }
+    return "  (restored a minimized window from the Dock in the background; the frontmost app did not change)"
+  }
+
   private func isMinimized(_ window: AXUIElement) -> Bool {
     axBool(window, kAXMinimizedAttribute) == true
   }

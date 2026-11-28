@@ -398,3 +398,34 @@ AX 降噪（对应第二轮“1Act 字符量约为 Codex 两倍”）：
 2. 模态区域另取自身与子元素 frame 的并集，以防 XPC 承载面板报告的 frame 偏小；本次 sheet 的 AX frame `[0,495,1470,448]` 本身已正确，该并集未改变结果。
 
 仍为 PNG（Codex 为 JPEG，148125 字节；1Act 裁切后约 279 KB）；紫色录制标志未处理（用户决定保持现状）。每次检查中最上层窗口均为 T3 Code 或 1Act 预览。单元测试 6/6 通过；原生回归与 UI 测试本轮未重跑。
+
+## 1Act 第三轮复测（对照 Codex 第二轮数据）
+
+本轮因目标不可见而在步骤 1 停止，未与 Codex CUA 对比或执行扩展重连步骤。版本信息（只读）为分支 `cua-parity-round2`、提交 `cccb4f6`。
+
+1Act 首次 `click(5)` 因未先获取本轮新 AX 被拒绝，未发送输入。随后新鲜 AX 返回 Chrome “no visible windows — app may be minimized or have no open window”；紧接着 `getScreenshot()` 返回 `Screenshot unavailable … Check macOS Screen Recording permission`，没有截图文件路径。依据后台操作规则，没有尝试前台激活、shell `open` 或其他运行时。因而第三轮未验证 AX 降噪、模态截图裁切、预览完成态或扩展重连。
+
+前台监控 `test-results/cua-compare/round3/frontlog2.log` 记录 ChatGPT PID 1235 和 1Act PID 11286，没有 Google Chrome 记录；这只能说明日志文件没有采到 Chrome，不能证明测试期外的窗口状态。具体尝试、失败输出及证据路径见 `test-results/cua-compare/round3/summary.md`。置信度：工具错误与监控原文高；关于模态截图和扩展重连的状态未验证。
+
+### 1239622 复测重试（第三轮步骤 1）
+
+用户表示 Chrome 已恢复为后台可见窗口，但提交 `1239622` 的 1Act 新鲜 AX 实际报告 Chrome 的唯一窗口仍为 minimized，并明确拒绝自行恢复（恢复会把窗口带到前台）；其截图接口也明确报 “all 1 window(s) … are minimized”。因此没有点击或粘贴，未完成第三轮步骤 1，后续流程与扩展重连测试未运行。
+
+前台监控在本次短观察期间只记录 ChatGPT PID 1235 和 1Act PID 14317，没有 Google Chrome。证据：`test-results/cua-compare/round3-1239622/step1-before.txt`、`frontlog2.log`。结论置信度高：被测运行时在本次查询时看到 Chrome 窗口处于最小化；截图缺失由最小化状态触发。其余改动效果均未验证。未使用 Codex CUA、未用 shell `open`、未改扩展或点击任何文件选择器按钮。
+
+### ff5066c 第三轮重试：测试窗口未出现在 AX 树
+
+只使用 1Act；监控先行启动。AX 返回的编号树只有 Gemini 窗口（Window 1）。同一运行时的只读 inventory 显示两个 Chrome 窗口：一个标题为空的候选测试窗口（WindowServer ID 1755），另一个为 Gemini（ID 1750）。由于用户要求只操作测试窗口编号，而 AX 并未提供该候选窗口的独立编号段，本轮没有任何 Chrome 点击、输入或截图。监控日志只有 ChatGPT 与 1Act，没有 Chrome。没有改动扩展。
+
+结论：提交 ff5066c 可以读取最小化 Gemini 的 AX，并在返回中说明最小化限制；但本轮没有证据验证该版本对测试窗口的操作能力，因为该窗口未出现在编号 AX 树中。截图、文件选择框、取消和扩展重连均未验证。证据在 `test-results/cua-compare/round3-ff5066c/summary.md`、`inventory.txt`、`frontlog2.log`。置信度高（工具返回与 inventory 所列窗口）；未验证（测试窗口的 AX 内容/可操作性）。
+
+### 最小化窗口（2026-11-29）
+
+用户反馈：目标应用只有最小化窗口时，1Act 只报告“没有可见窗口”，截图报错误导为录屏权限问题，无法继续；而 Codex CUA 会把窗口恢复出来并随即退到后台，只出现一次从 Dock 弹出的动画。
+
+过程与反证：
+1. 先实现“不恢复窗口”的辅助功能操作（提交 `ff5066c`）：最小化的 Chrome 窗口仍可读取约 646 个 AX 节点，可用 AXPress、设值、AXConfirm 操作，但不能截图。该路径保留为恢复失败时的后备，未实测点击。
+2. 实验：对最小化的 Chrome 窗口设置 `AXMinimized=false`。第一次每 100 ms 采样，前台与最上层窗口始终是 T3 Code，截图也显示 Chrome 在后面；第二次在 1Act 内执行时，`frontlog2` 记录 Chrome 成为最上层并停留（前台应用仍为 T3 Code）。结论：恢复后窗口顺序不稳定，不能假设它停在后面。
+3. 修复：恢复完成后，对恢复前的前台应用（不是目标、也不是 1Act）的窗口自下而上执行 AXRaise。复测：`frontlog2` 记录 Chrome 在最上层约 0.54 秒（Dock 弹出动画期间），随后回到 T3 Code；前台应用全程未变；截图正常（906.5 KB 整窗 PNG）。AX 输出首行附注 `(restored a minimized window from the Dock in the background; …)`；若目标成为前台应用，附注改为要求报告前台侵入。
+
+边界：这是对用户正在使用的前台应用窗口执行 AXRaise，不激活目标应用；Dock 动画期间约半秒的可见闪现与 Codex 的表现一致，但不是零干扰。多显示器、全屏 Space、前台应用无 AX 窗口时未验证。
