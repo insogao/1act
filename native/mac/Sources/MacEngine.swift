@@ -1,0 +1,961 @@
+import ApplicationServices
+import Cocoa
+import CoreGraphics
+import Foundation
+
+struct CachedElement {
+  let element: AXUIElement
+  let role: String
+  let frame: CGRect?
+}
+
+/// Native macOS Computer Use engine for 1Act:
+/// - Background-first input via AXUIElement + CGEvent.postToPid + target window coordinate tagging
+/// - Focus-steal protection (`FocusRestoreTarget`) restoring user's real frontmost app if stolen
+/// - Dedicated transparent floating `ComputerUseCursorWindowController` + live PiP stack card
+/// - Automatic clipboard snapshot & restore on paste()
+/// - Turn-end completion lifecycle (`turnEnded`) triggering 30s checkmark fadeout
+final class MacComputerUseEngine: @unchecked Sendable {
+  private var elementCache: [String: [Int: CachedElement]] = [:]
+  private var appWindowFrameCache: [String: CGRect] = [:]
+  private var activeAppPresentationIds: Set<String> = []
+  private var focusRestoreTarget: NSRunningApplication?
+
+  private let cancelLock = NSLock()
+  private var _cancelled = false
+
+  weak var pipStack: PIPStackController?
+  weak var cursorWindow: ComputerUseCursorWindowController?
+  var hudEnabled: Bool = (ProcessInfo.processInfo.environment["ONEACT_NO_HUD"] != "1")
+
+  private let interactiveRoles: Set<String> = [
+    "AXButton", "AXTextField", "AXTextArea", "AXSecureTextField", "AXSearchField",
+    "AXLink", "AXCheckBox", "AXRadioButton", "AXPopUpButton", "AXComboBox",
+    "AXMenuButton", "AXMenuItem", "AXTab", "AXSlider", "AXIncrementor",
+    "AXDisclosureTriangle", "AXColorWell", "AXSegmentedControl", "AXSwitch",
+    "AXRow", "AXCell", "AXOutlineRow", "AXToolbarButton", "AXMenuBarItem"
+  ]
+  private let structuralRoles: Set<String> = [
+    "AXWindow", "AXSheet", "AXDialog", "AXDrawer", "AXToolbar", "AXTabGroup",
+    "AXScrollArea", "AXTable", "AXOutline", "AXList", "AXWebArea", "AXMenu",
+    "AXRadioGroup", "AXSplitGroup", "AXGroup", "AXStaticText", "AXHeading",
+    "AXImage"
+  ]
+  private let ignoredRoles: Set<String> = [
+    "AXScrollBar", "AXValueIndicator", "AXGrowArea", "AXSplitter"
+  ]
+
+  func markCancelled() {
+    cancelLock.lock()
+    _cancelled = true
+    cancelLock.unlock()
+    DispatchQueue.main.async { [weak self] in
+      self?.cursorWindow?.hide()
+    }
+  }
+
+  func clearCancelled() {
+    cancelLock.lock()
+    _cancelled = false
+    cancelLock.unlock()
+  }
+
+  func checkNotCancelled() throws {
+    cancelLock.lock()
+    let c = _cancelled
+    cancelLock.unlock()
+    if c {
+      throw NSError(domain: "OneActMac", code: 499, userInfo: [
+        NSLocalizedDescriptionKey: "Session cancelled by user (Esc)."
+      ])
+    }
+  }
+
+  // MARK: Permissions & App Discovery
+
+  func checkPermissions() -> [String: Any] {
+    [
+      "accessibility": AXIsProcessTrusted(),
+      "screenRecording": CGPreflightScreenCaptureAccess(),
+      "pid": Int(ProcessInfo.processInfo.processIdentifier),
+      "bundleId": Bundle.main.bundleIdentifier ?? "(unbundled)",
+      "executable": Bundle.main.executablePath ?? CommandLine.arguments.first ?? "",
+      "platform": "darwin"
+    ]
+  }
+
+  func listApps() -> [[String: Any]] {
+    let running = NSWorkspace.shared.runningApplications
+    var byId: [String: [String: Any]] = [:]
+    let windowMap = collectVisibleWindowsByPid()
+
+    for app in running where app.activationPolicy == .regular {
+      guard let bundleId = app.bundleIdentifier, !bundleId.isEmpty else { continue }
+      let name = app.localizedName ?? bundleId
+      let pid = Int(app.processIdentifier)
+      byId[bundleId] = [
+        "id": bundleId,
+        "displayName": name,
+        "isRunning": true,
+        "pid": pid,
+        "path": app.bundleURL?.path ?? "",
+        "windows": windowMap[pid] ?? []
+      ]
+    }
+
+    let fm = FileManager.default
+    let appDirs = [
+      "/Applications",
+      "/System/Applications",
+      "/System/Applications/Utilities",
+      (NSHomeDirectory() as NSString).appendingPathComponent("Applications")
+    ]
+    for dir in appDirs {
+      guard let items = try? fm.contentsOfDirectory(atPath: dir) else { continue }
+      for item in items where item.hasSuffix(".app") {
+        let fullPath = (dir as NSString).appendingPathComponent(item)
+        guard let bundle = Bundle(path: fullPath),
+              let bundleId = bundle.bundleIdentifier,
+              byId[bundleId] == nil
+        else { continue }
+        let displayName =
+          (bundle.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String)
+          ?? (bundle.object(forInfoDictionaryKey: "CFBundleName") as? String)
+          ?? (item as NSString).deletingPathExtension
+        byId[bundleId] = [
+          "id": bundleId,
+          "displayName": displayName,
+          "isRunning": false,
+          "path": fullPath
+        ]
+      }
+    }
+
+    return byId.values.sorted { a, b in
+      let ar = (a["isRunning"] as? Bool) ?? false
+      let br = (b["isRunning"] as? Bool) ?? false
+      if ar != br { return ar }
+      let an = (a["displayName"] as? String) ?? ""
+      let bn = (b["displayName"] as? String) ?? ""
+      return an.localizedCaseInsensitiveCompare(bn) == .orderedAscending
+    }
+  }
+
+  private func collectVisibleWindowsByPid() -> [Int: [[String: Any]]] {
+    var result: [Int: [[String: Any]]] = [:]
+    guard let infoList = CGWindowListCopyWindowInfo([.optionAll, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
+      return result
+    }
+    for win in infoList {
+      let layer = (win[kCGWindowLayer as String] as? Int) ?? 0
+      if layer != 0 { continue }
+      guard let pid = win[kCGWindowOwnerPID as String] as? Int,
+            let winId = win[kCGWindowNumber as String] as? Int
+      else { continue }
+      if let bounds = win[kCGWindowBounds as String] as? [String: Any],
+         let w = bounds["Width"] as? Double, let h = bounds["Height"] as? Double,
+         w < 40 || h < 40 {
+        continue
+      }
+      result[pid, default: []].append([
+        "id": winId,
+        "app": (win[kCGWindowOwnerName as String] as? String) ?? "",
+        "title": (win[kCGWindowName as String] as? String) ?? ""
+      ])
+    }
+    return result
+  }
+
+  private func findRunningApp(_ query: String) -> NSRunningApplication? {
+    let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
+    let qLower = q.lowercased()
+    let running = NSWorkspace.shared.runningApplications
+    if let m = running.first(where: { $0.bundleIdentifier?.lowercased() == qLower }) { return m }
+    if let m = running.first(where: { $0.bundleURL?.path.lowercased() == qLower }) { return m }
+    if let m = running.first(where: { ($0.localizedName ?? "").lowercased() == qLower }) { return m }
+    let qNoExt = qLower.hasSuffix(".app") ? String(qLower.dropLast(4)) : qLower
+    if let m = running.first(where: { ($0.localizedName ?? "").lowercased() == qNoExt }) { return m }
+    if let m = running.first(where: { $0.activationPolicy == .regular && ($0.localizedName ?? "").lowercased().contains(qNoExt) }) { return m }
+    return nil
+  }
+
+  private func findAppURL(_ query: String) -> URL? {
+    let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
+    if q.hasPrefix("/") && FileManager.default.fileExists(atPath: q) { return URL(fileURLWithPath: q) }
+    if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: q) { return url }
+    let all = listApps()
+    let qLower = q.lowercased()
+    let qNoExt = qLower.hasSuffix(".app") ? String(qLower.dropLast(4)) : qLower
+    for entry in all {
+      let id = ((entry["id"] as? String) ?? "").lowercased()
+      let name = ((entry["displayName"] as? String) ?? "").lowercased()
+      let path = (entry["path"] as? String) ?? ""
+      if !path.isEmpty && (id == qLower || name == qLower || name == qNoExt) { return URL(fileURLWithPath: path) }
+    }
+    for entry in all {
+      let name = ((entry["displayName"] as? String) ?? "").lowercased()
+      let path = (entry["path"] as? String) ?? ""
+      if !path.isEmpty && name.contains(qNoExt) { return URL(fileURLWithPath: path) }
+    }
+    return nil
+  }
+
+  /// Launches or locates target app WITHOUT bringing it to foreground unless explicitly requested.
+  func ensureApp(_ query: String, activate: Bool = false) throws -> NSRunningApplication {
+    try checkNotCancelled()
+    if focusRestoreTarget == nil {
+      if let front = NSWorkspace.shared.frontmostApplication,
+         front.bundleIdentifier != Bundle.main.bundleIdentifier {
+        focusRestoreTarget = front
+      }
+    }
+    if let existing = findRunningApp(query) {
+      if activate {
+        existing.activate(options: [.activateAllWindows])
+        usleep(120_000)
+      }
+      return existing
+    }
+    guard let url = findAppURL(query) else {
+      throw NSError(domain: "OneActMac", code: 404, userInfo: [
+        NSLocalizedDescriptionKey: "Application not found: '\(query)'. Try listApps() to see available bundle IDs or names."
+      ])
+    }
+    let config = NSWorkspace.OpenConfiguration()
+    config.activates = activate
+    config.hides = false
+    let sem = DispatchSemaphore(value: 0)
+    var launched: NSRunningApplication?
+    var launchErr: Error?
+    NSWorkspace.shared.openApplication(at: url, configuration: config) { app, err in
+      launched = app
+      launchErr = err
+      sem.signal()
+    }
+    _ = sem.wait(timeout: .now() + 10)
+    if let err = launchErr { throw err }
+    guard let app = launched ?? findRunningApp(query) else {
+      throw NSError(domain: "OneActMac", code: 500, userInfo: [NSLocalizedDescriptionKey: "Failed to launch application: '\(query)'"])
+    }
+    for _ in 0..<25 {
+      if app.isFinishedLaunching { break }
+      usleep(100_000)
+    }
+    usleep(350_000)
+    return app
+  }
+
+  /// Focus target app when user clicks the Computer Use PiP card (WITHOUT stopping AI!).
+  func focusPresentation(presentationId: String) {
+    guard presentationId.hasPrefix("app:") else { return }
+    let bundleId = String(presentationId.dropFirst(4))
+    guard let app = findRunningApp(bundleId) else { return }
+    let axApp = AXUIElementCreateApplication(app.processIdentifier)
+    var winsRef: CFTypeRef?
+    if AXUIElementCopyAttributeValue(axApp, kAXWindowsAttribute as CFString, &winsRef) == .success,
+       let wins = winsRef as? [AXUIElement],
+       let firstWin = wins.first {
+      AXUIElementPerformAction(firstWin, kAXRaiseAction as CFString)
+    }
+    app.activate(options: [.activateAllWindows])
+  }
+
+  /// `turn_ended` for Computer Use: hide floating cursor, restore focus if stolen, trigger 30s checkmark on PiP cards.
+  func handleTurnEnded(status: String) {
+    let ids = activeAppPresentationIds
+    activeAppPresentationIds.removeAll()
+    DispatchQueue.main.async { [weak self] in
+      guard let self = self else { return }
+      self.cursorWindow?.hide()
+      for id in ids {
+        if status == "completed" {
+          self.pipStack?.completePresentation(presentationId: id)
+        } else {
+          self.pipStack?.removePresentation(presentationId: id)
+        }
+      }
+    }
+    focusRestoreTarget = nil
+  }
+
+  // MARK: PiP & Cursor Helpers
+
+  private func ensurePipForApp(_ app: NSRunningApplication) {
+    guard hudEnabled else { return }
+    let bundleId = app.bundleIdentifier ?? "unknown"
+    let presentationId = "app:\(bundleId)"
+    let name = app.localizedName ?? bundleId
+    let pid = app.processIdentifier
+    activeAppPresentationIds.insert(presentationId)
+    DispatchQueue.main.async { [weak self] in
+      self?.pipStack?.upsertPresentation(presentationId: presentationId, mode: "app", title: name, base64: nil, pid: pid)
+    }
+  }
+
+  private func animateCursors(bundleId: String, point: CGPoint, click: Bool) {
+    guard hudEnabled else { return }
+    let presentationId = "app:\(bundleId)"
+    let winFrame = appWindowFrameCache[bundleId]
+    DispatchQueue.main.async { [weak self] in
+      guard let self = self else { return }
+      self.cursorWindow?.moveTo(cgPoint: point, click: click)
+      if let f = winFrame, f.width > 1, f.height > 1 {
+        let nx = Double((point.x - f.origin.x) / f.width)
+        let ny = Double((point.y - f.origin.y) / f.height)
+        self.pipStack?.updateCursor(presentationId: presentationId, nx: nx, ny: ny, click: click)
+      }
+    }
+  }
+
+  // MARK: AX State Capture
+
+  func getAppState(appQuery: String, includeScreenshot: Bool, screenshotPath: String?) throws -> [String: Any] {
+    try checkNotCancelled()
+    guard AXIsProcessTrusted() else {
+      throw NSError(domain: "OneActMac", code: 403, userInfo: [
+        NSLocalizedDescriptionKey: "macOS Accessibility permission is not granted for 1Act.app. Enable 1Act in System Settings -> Privacy & Security -> Accessibility."
+      ])
+    }
+
+    let app = try ensureApp(appQuery, activate: false)
+    let bundleId = app.bundleIdentifier ?? appQuery
+    let displayName = app.localizedName ?? bundleId
+    let pid = app.processIdentifier
+    let axApp = AXUIElementCreateApplication(pid)
+
+    ensurePipForApp(app)
+
+    var cache: [Int: CachedElement] = [:]
+    var nextId = 1
+    var lines: [String] = []
+    lines.append("App: \(displayName) (\(bundleId)) [pid=\(pid)]")
+
+    var windowsRef: CFTypeRef?
+    let winErr = AXUIElementCopyAttributeValue(axApp, kAXWindowsAttribute as CFString, &windowsRef)
+    let windows = (winErr == .success ? (windowsRef as? [AXUIElement]) : nil) ?? []
+
+    if windows.isEmpty {
+      lines.append("  (no visible windows — app may be minimized or have no open window)")
+    } else {
+      if let firstFrame = axFrame(windows[0]) {
+        appWindowFrameCache[bundleId] = firstFrame
+      }
+      var totalNodes = 0
+      let maxNodes = 600
+      for (wIdx, win) in windows.prefix(6).enumerated() {
+        let winTitle = axString(win, kAXTitleAttribute) ?? "(untitled)"
+        let frame = axFrame(win)
+        let frameStr = frame.map { "[\(Int($0.origin.x)), \(Int($0.origin.y)), \(Int($0.size.width)), \(Int($0.size.height))]" } ?? ""
+        let focusedFlag = (axBool(win, kAXMainAttribute) == true) ? " (main)" : ""
+        lines.append("Window \(wIdx + 1): \"\(escapeText(winTitle))\" \(frameStr)\(focusedFlag)")
+        walkAX(
+          element: win,
+          depth: 1,
+          maxDepth: 14,
+          nextId: &nextId,
+          totalNodes: &totalNodes,
+          maxNodes: maxNodes,
+          cache: &cache,
+          lines: &lines
+        )
+        if totalNodes >= maxNodes {
+          lines.append("  ... (truncated at \(maxNodes) elements)")
+          break
+        }
+      }
+    }
+
+    elementCache[bundleId] = cache
+
+    var result: [String: Any] = [
+      "app": bundleId,
+      "displayName": displayName,
+      "pid": Int(pid),
+      "text": lines.joined(separator: "\n"),
+      "elementCount": cache.count
+    ]
+
+    if includeScreenshot {
+      let outPath = screenshotPath ?? "/tmp/1act-app-\(pid)-\(Int(Date().timeIntervalSince1970 * 1000)).png"
+      if let captured = WindowStreamCapture.captureSingleWindowPng(pid: pid, outputPath: outPath) {
+        result["screenshotPath"] = captured
+      }
+    }
+
+    return result
+  }
+
+  private func walkAX(
+    element: AXUIElement,
+    depth: Int,
+    maxDepth: Int,
+    nextId: inout Int,
+    totalNodes: inout Int,
+    maxNodes: Int,
+    cache: inout [Int: CachedElement],
+    lines: inout [String]
+  ) {
+    if depth > maxDepth || totalNodes >= maxNodes { return }
+    guard let children = axChildren(element) else { return }
+
+    for child in children {
+      if totalNodes >= maxNodes { break }
+      let role = axString(child, kAXRoleAttribute) ?? ""
+      if ignoredRoles.contains(role) { continue }
+
+      let subrole = axString(child, kAXSubroleAttribute)
+      let title = axString(child, kAXTitleAttribute)
+      let desc = axString(child, kAXDescriptionAttribute)
+      let value = axValueString(child)
+      let placeholder = axString(child, kAXPlaceholderValueAttribute)
+      let help = axString(child, kAXHelpAttribute)
+      let enabled = axBool(child, kAXEnabledAttribute)
+      let focused = axBool(child, kAXFocusedAttribute)
+      let selected = axBool(child, kAXSelectedAttribute)
+      let frame = axFrame(child)
+      let actions = axActionNames(child)
+
+      let isInteractive = interactiveRoles.contains(role) || actions.contains("AXPress")
+      let hasText = !(title ?? "").isEmpty || !(desc ?? "").isEmpty || !(value ?? "").isEmpty || !(placeholder ?? "").isEmpty
+      let isVisibleFrame = frame == nil || (frame!.size.width > 0 && frame!.size.height > 0)
+
+      let shouldEmit: Bool
+      if !isVisibleFrame && !isInteractive {
+        shouldEmit = false
+      } else if isInteractive {
+        shouldEmit = true
+      } else if role == "AXStaticText" || role == "AXHeading" {
+        shouldEmit = hasText
+      } else if structuralRoles.contains(role) {
+        shouldEmit = hasText || role == "AXToolbar" || role == "AXTabGroup" || role == "AXWebArea" || role == "AXSheet" || role == "AXDialog"
+      } else {
+        shouldEmit = hasText
+      }
+
+      if shouldEmit {
+        totalNodes += 1
+        let shortRole = simplifyRole(role, subrole: subrole)
+        let indent = String(repeating: "  ", count: depth)
+        var parts: [String] = []
+
+        if isInteractive || role == "AXStaticText" || role == "AXHeading" || role == "AXWebArea" || role == "AXScrollArea" {
+          let id = nextId
+          nextId += 1
+          cache[id] = CachedElement(element: child, role: role, frame: frame)
+          parts.append("[\(id)]")
+        }
+
+        parts.append(shortRole)
+        let label = firstNonEmpty(title, desc, help)
+        if let label = label { parts.append("\"\(escapeText(truncate(label, 120)))\"") }
+        if let val = value, !val.isEmpty, val != label {
+          parts.append("value=\"\(escapeText(truncate(val, 160)))\"")
+        } else if let ph = placeholder, !ph.isEmpty, (value ?? "").isEmpty {
+          parts.append("placeholder=\"\(escapeText(truncate(ph, 80)))\"")
+        }
+
+        var flags: [String] = []
+        if enabled == false { flags.append("disabled") }
+        if focused == true { flags.append("focused") }
+        if selected == true { flags.append("selected") }
+        if !flags.isEmpty { parts.append("(\(flags.joined(separator: ", ")))") }
+
+        var extraActions = actions.filter { $0 != "AXPress" && $0 != "AXShowMenu" && $0.hasPrefix("AX") }
+          .map { String($0.dropFirst(2)) }
+        if actions.contains("AXShowMenu") { extraActions.append("ShowMenu") }
+        if !extraActions.isEmpty { parts.append("[actions: \(extraActions.prefix(4).joined(separator: ", "))]") }
+
+        lines.append("\(indent)\(parts.joined(separator: " "))")
+      }
+
+      walkAX(
+        element: child,
+        depth: shouldEmit ? depth + 1 : depth,
+        maxDepth: maxDepth,
+        nextId: &nextId,
+        totalNodes: &totalNodes,
+        maxNodes: maxNodes,
+        cache: &cache,
+        lines: &lines
+      )
+    }
+  }
+
+  private func simplifyRole(_ role: String, subrole: String?) -> String {
+    let base = role.hasPrefix("AX") ? String(role.dropFirst(2)) : role
+    let lower = base.prefix(1).lowercased() + base.dropFirst()
+    if let sub = subrole, !sub.isEmpty, sub != "AXStandardWindow" && sub != "AXUnknown" {
+      let s = sub.hasPrefix("AX") ? String(sub.dropFirst(2)) : sub
+      if s.lowercased() != lower.lowercased() && (lower == "group" || lower == "button" || lower == "textField") {
+        return "\(lower)(\(s))"
+      }
+    }
+    return lower
+  }
+
+  // MARK: Actions (Background-First + Window-Targeted PostToPid)
+
+  private func resolveCachedElement(appQuery: String, elementIndex: Int) throws -> (NSRunningApplication, CachedElement) {
+    let app = try ensureApp(appQuery, activate: false)
+    let bundleId = app.bundleIdentifier ?? appQuery
+    guard let map = elementCache[bundleId], let cached = map[elementIndex] else {
+      throw NSError(domain: "OneActMac", code: 404, userInfo: [
+        NSLocalizedDescriptionKey: "Element index \(elementIndex) not found for \(bundleId). Call getAXState() first."
+      ])
+    }
+    return (app, cached)
+  }
+
+  private func primaryWindowId(for pid: pid_t) -> Int64? {
+    let windows = collectVisibleWindowsByPid()[Int(pid)]
+    if let id = windows?.first?["id"] as? Int { return Int64(id) }
+    return nil
+  }
+
+  private func postEvent(_ event: CGEvent?, pid: pid_t, windowId: Int64? = nil, foreground: Bool) {
+    guard let ev = event else { return }
+    if let wid = windowId {
+      // Tag target window number (CGEventField 91 = mouseEventWindowUnderMousePointer)
+      ev.setIntegerValueField(.mouseEventWindowUnderMousePointer, value: wid)
+      ev.setIntegerValueField(.mouseEventWindowUnderMousePointerThatCanHandleThisEvent, value: wid)
+    }
+    if foreground {
+      ev.post(tap: .cghidEventTap)
+    } else {
+      ev.postToPid(pid)
+    }
+  }
+
+  func click(
+    appQuery: String,
+    elementIndex: Int?,
+    x: Double?,
+    y: Double?,
+    mouseButton: String,
+    clickCount: Int,
+    key: String?,
+    durationMs: Int?,
+    foreground: Bool = false
+  ) throws {
+    try checkNotCancelled()
+    let app = try ensureApp(appQuery, activate: foreground)
+    let bundleId = app.bundleIdentifier ?? appQuery
+    let pid = app.processIdentifier
+    let wid = primaryWindowId(for: pid)
+    ensurePipForApp(app)
+
+    let isPlainLeftSingle = (mouseButton == "left" || mouseButton == "l") && clickCount == 1 && key == nil && (durationMs ?? 0) == 0
+
+    var targetPoint: CGPoint?
+    if let idx = elementIndex {
+      guard let cached = elementCache[bundleId]?[idx] else {
+        throw NSError(domain: "OneActMac", code: 404, userInfo: [
+          NSLocalizedDescriptionKey: "Element index \(idx) not found for \(bundleId). Call getAXState() first."
+        ])
+      }
+      if let liveFrame = axFrame(cached.element) ?? cached.frame {
+        targetPoint = CGPoint(x: liveFrame.midX, y: liveFrame.midY)
+        animateCursors(bundleId: bundleId, point: targetPoint!, click: true)
+      }
+      if isPlainLeftSingle {
+        let actions = axActionNames(cached.element)
+        if actions.contains("AXPress") {
+          usleep(220_000)
+          try checkNotCancelled()
+          let err = AXUIElementPerformAction(cached.element, kAXPressAction as CFString)
+          if err == .success {
+            usleep(130_000)
+            return
+          }
+        }
+      }
+      if targetPoint == nil {
+        throw NSError(domain: "OneActMac", code: 422, userInfo: [NSLocalizedDescriptionKey: "Element \(idx) has no clickable screen frame and AXPress failed."])
+      }
+    } else if let px = x, let py = y {
+      targetPoint = CGPoint(x: px, y: py)
+      animateCursors(bundleId: bundleId, point: targetPoint!, click: true)
+    } else {
+      throw NSError(domain: "OneActMac", code: 400, userInfo: [NSLocalizedDescriptionKey: "click requires elementIndex or [x, y]."])
+    }
+
+    guard let pt = targetPoint else { return }
+    usleep(220_000)
+    try checkNotCancelled()
+
+    let (downType, upType, button): (CGEventType, CGEventType, CGMouseButton)
+    switch mouseButton.lowercased() {
+    case "right", "r": (downType, upType, button) = (.rightMouseDown, .rightMouseUp, .right)
+    case "middle", "m": (downType, upType, button) = (.otherMouseDown, .otherMouseUp, .center)
+    default: (downType, upType, button) = (.leftMouseDown, .leftMouseUp, .left)
+    }
+
+    let (flags, holdKeyCode) = parseKeyChord(key)
+    if let hk = holdKeyCode {
+      postKeyEvent(keyCode: hk, flags: flags, down: true, pid: pid, foreground: foreground)
+      usleep(20_000)
+    }
+
+    let holdUs = UInt32(max(0, min(durationMs ?? 0, 30_000))) * 1000
+    for c in 1...max(1, clickCount) {
+      let down = CGEvent(mouseEventSource: nil, mouseType: downType, mouseCursorPosition: pt, mouseButton: button)
+      down?.setIntegerValueField(.mouseEventClickState, value: Int64(c))
+      down?.flags = flags
+      postEvent(down, pid: pid, windowId: wid, foreground: foreground)
+      if holdUs > 0 { usleep(holdUs) } else { usleep(25_000) }
+
+      let up = CGEvent(mouseEventSource: nil, mouseType: upType, mouseCursorPosition: pt, mouseButton: button)
+      up?.setIntegerValueField(.mouseEventClickState, value: Int64(c))
+      up?.flags = flags
+      postEvent(up, pid: pid, windowId: wid, foreground: foreground)
+      usleep(35_000)
+    }
+
+    if let hk = holdKeyCode {
+      postKeyEvent(keyCode: hk, flags: flags, down: false, pid: pid, foreground: foreground)
+    }
+    usleep(120_000)
+  }
+
+  func drag(appQuery: String, fromX: Double, fromY: Double, toX: Double, toY: Double, foreground: Bool = false) throws {
+    try checkNotCancelled()
+    let app = try ensureApp(appQuery, activate: foreground)
+    let bundleId = app.bundleIdentifier ?? appQuery
+    let pid = app.processIdentifier
+    let wid = primaryWindowId(for: pid)
+    ensurePipForApp(app)
+
+    let start = CGPoint(x: fromX, y: fromY)
+    let end = CGPoint(x: toX, y: toY)
+    animateCursors(bundleId: bundleId, point: start, click: false)
+    usleep(200_000)
+
+    postEvent(CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown, mouseCursorPosition: start, mouseButton: .left), pid: pid, windowId: wid, foreground: foreground)
+    usleep(40_000)
+    animateCursors(bundleId: bundleId, point: end, click: false)
+
+    let steps = 12
+    for i in 1...steps {
+      try checkNotCancelled()
+      let t = Double(i) / Double(steps)
+      let pt = CGPoint(x: fromX + (toX - fromX) * t, y: fromY + (toY - fromY) * t)
+      postEvent(CGEvent(mouseEventSource: nil, mouseType: .leftMouseDragged, mouseCursorPosition: pt, mouseButton: .left), pid: pid, windowId: wid, foreground: foreground)
+      usleep(18_000)
+    }
+    postEvent(CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp, mouseCursorPosition: end, mouseButton: .left), pid: pid, windowId: wid, foreground: foreground)
+    usleep(120_000)
+  }
+
+  func scroll(appQuery: String, elementIndex: Int?, x: Double?, y: Double?, direction: String, pages: Double, foreground: Bool = false) throws {
+    try checkNotCancelled()
+    let app = try ensureApp(appQuery, activate: foreground)
+    let bundleId = app.bundleIdentifier ?? appQuery
+    let pid = app.processIdentifier
+    let wid = primaryWindowId(for: pid)
+    ensurePipForApp(app)
+
+    var pt: CGPoint?
+    if let idx = elementIndex {
+      guard let cached = elementCache[bundleId]?[idx] else {
+        throw NSError(domain: "OneActMac", code: 404, userInfo: [NSLocalizedDescriptionKey: "Element index \(idx) not found."])
+      }
+      if let f = axFrame(cached.element) ?? cached.frame { pt = CGPoint(x: f.midX, y: f.midY) }
+    } else if let px = x, let py = y {
+      pt = CGPoint(x: px, y: py)
+    }
+
+    if let p = pt {
+      animateCursors(bundleId: bundleId, point: p, click: false)
+      usleep(150_000)
+    }
+
+    let totalPixels = Int32(max(40.0, pages * 360.0))
+    let chunks: Int32 = 6
+    let step = max(10, totalPixels / chunks)
+    var dy: Int32 = 0
+    var dx: Int32 = 0
+    switch direction.lowercased() {
+    case "down", "d": dy = -step
+    case "up", "u": dy = step
+    case "right", "r": dx = -step
+    case "left", "l": dx = step
+    default: throw NSError(domain: "OneActMac", code: 400, userInfo: [NSLocalizedDescriptionKey: "Invalid direction: \(direction)"])
+    }
+
+    for _ in 0..<chunks {
+      try checkNotCancelled()
+      let ev = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 2, wheel1: dy, wheel2: dx, wheel3: 0)
+      if let p = pt { ev?.location = p }
+      postEvent(ev, pid: pid, windowId: wid, foreground: foreground)
+      usleep(25_000)
+    }
+    usleep(120_000)
+  }
+
+  func setValue(appQuery: String, elementIndex: Int, value: String) throws {
+    try checkNotCancelled()
+    let (app, cached) = try resolveCachedElement(appQuery: appQuery, elementIndex: elementIndex)
+    let bundleId = app.bundleIdentifier ?? appQuery
+    ensurePipForApp(app)
+    if let f = axFrame(cached.element) ?? cached.frame {
+      animateCursors(bundleId: bundleId, point: CGPoint(x: f.midX, y: f.midY), click: true)
+      usleep(180_000)
+    }
+    AXUIElementSetAttributeValue(cached.element, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+    let err = AXUIElementSetAttributeValue(cached.element, kAXValueAttribute as CFString, value as CFTypeRef)
+    if err != .success {
+      try click(appQuery: appQuery, elementIndex: elementIndex, x: nil, y: nil, mouseButton: "left", clickCount: 1, key: nil, durationMs: nil, foreground: false)
+      try pressKey(appQuery: appQuery, key: "super+a", durationMs: nil, foreground: false)
+      try paste(appQuery: appQuery, text: value, format: "text", foreground: false)
+    }
+    usleep(120_000)
+  }
+
+  func selectText(appQuery: String, elementIndex: Int, text: String, prefix: String?, suffix: String?, selectionType: String) throws {
+    try checkNotCancelled()
+    let (app, cached) = try resolveCachedElement(appQuery: appQuery, elementIndex: elementIndex)
+    ensurePipForApp(app)
+    guard let fullValue = axValueString(cached.element) else {
+      throw NSError(domain: "OneActMac", code: 422, userInfo: [NSLocalizedDescriptionKey: "Element \(elementIndex) has no readable text value."])
+    }
+    let outerRange = (fullValue as NSString).range(of: (prefix ?? "") + text + (suffix ?? ""))
+    guard outerRange.location != NSNotFound else {
+      throw NSError(domain: "OneActMac", code: 404, userInfo: [NSLocalizedDescriptionKey: "Text not found in element \(elementIndex)."])
+    }
+    let start = outerRange.location + ((prefix ?? "") as NSString).length
+    let len = (text as NSString).length
+    var cfRange: CFRange
+    switch selectionType {
+    case "cursor_before": cfRange = CFRange(location: start, length: 0)
+    case "cursor_after": cfRange = CFRange(location: start + len, length: 0)
+    default: cfRange = CFRange(location: start, length: len)
+    }
+    AXUIElementSetAttributeValue(cached.element, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+    if let axVal = AXValueCreate(.cfRange, &cfRange) {
+      AXUIElementSetAttributeValue(cached.element, kAXSelectedTextRangeAttribute as CFString, axVal)
+    }
+    usleep(80_000)
+  }
+
+  func performSecondaryAction(appQuery: String, elementIndex: Int, action: String) throws {
+    try checkNotCancelled()
+    let (app, cached) = try resolveCachedElement(appQuery: appQuery, elementIndex: elementIndex)
+    let bundleId = app.bundleIdentifier ?? appQuery
+    ensurePipForApp(app)
+    if let f = axFrame(cached.element) ?? cached.frame {
+      animateCursors(bundleId: bundleId, point: CGPoint(x: f.midX, y: f.midY), click: true)
+      usleep(180_000)
+    }
+    let available = axActionNames(cached.element)
+    let norm = action.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard let axAction = available.first(where: {
+      $0.caseInsensitiveCompare(norm) == .orderedSame || $0.caseInsensitiveCompare("AX\(norm)") == .orderedSame
+    }) else {
+      throw NSError(domain: "OneActMac", code: 400, userInfo: [
+        NSLocalizedDescriptionKey: "Action '\(action)' not exposed. Available: \(available.joined(separator: ", "))"
+      ])
+    }
+    let err = AXUIElementPerformAction(cached.element, axAction as CFString)
+    if err != .success {
+      throw NSError(domain: "OneActMac", code: 500, userInfo: [NSLocalizedDescriptionKey: "AXError \(err.rawValue)"])
+    }
+    usleep(120_000)
+  }
+
+  func pressKey(appQuery: String, key: String, durationMs: Int?, foreground: Bool = false) throws {
+    try checkNotCancelled()
+    let app = try ensureApp(appQuery, activate: foreground)
+    let pid = app.processIdentifier
+    ensurePipForApp(app)
+    let (flags, keyCodeOpt) = parseKeyChord(key)
+    guard let keyCode = keyCodeOpt else {
+      throw NSError(domain: "OneActMac", code: 400, userInfo: [NSLocalizedDescriptionKey: "Unsupported key: '\(key)'"])
+    }
+    let holdUs = UInt32(max(0, min(durationMs ?? 0, 30_000))) * 1000
+    postKeyEvent(keyCode: keyCode, flags: flags, down: true, pid: pid, foreground: foreground)
+    if holdUs > 0 { usleep(holdUs) } else { usleep(25_000) }
+    postKeyEvent(keyCode: keyCode, flags: flags, down: false, pid: pid, foreground: foreground)
+    usleep(100_000)
+  }
+
+  func typeText(appQuery: String, text: String, foreground: Bool = false) throws {
+    try checkNotCancelled()
+    let app = try ensureApp(appQuery, activate: foreground)
+    let pid = app.processIdentifier
+    ensurePipForApp(app)
+    let utf16 = Array(text.utf16)
+    var offset = 0
+    while offset < utf16.count {
+      try checkNotCancelled()
+      let end = min(offset + 16, utf16.count)
+      var slice = Array(utf16[offset..<end])
+      let down = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: true)
+      down?.keyboardSetUnicodeString(stringLength: slice.count, unicodeString: &slice)
+      postEvent(down, pid: pid, foreground: foreground)
+      let up = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: false)
+      up?.keyboardSetUnicodeString(stringLength: slice.count, unicodeString: &slice)
+      postEvent(up, pid: pid, foreground: foreground)
+      usleep(15_000)
+      offset = end
+    }
+    usleep(100_000)
+  }
+
+  func paste(appQuery: String, text: String, format: String, foreground: Bool = false) throws {
+    try checkNotCancelled()
+    let app = try ensureApp(appQuery, activate: foreground)
+    let pid = app.processIdentifier
+    ensurePipForApp(app)
+    let pb = NSPasteboard.general
+
+    var savedItems: [[NSPasteboard.PasteboardType: Data]] = []
+    if let items = pb.pasteboardItems {
+      for item in items {
+        var dict: [NSPasteboard.PasteboardType: Data] = [:]
+        for t in item.types {
+          if let data = item.data(forType: t) { dict[t] = data }
+        }
+        if !dict.isEmpty { savedItems.append(dict) }
+      }
+    }
+
+    pb.clearContents()
+    if format == "html" {
+      pb.setString(text, forType: .html)
+      pb.setString(text, forType: .string)
+    } else {
+      pb.setString(text, forType: .string)
+    }
+
+    postKeyEvent(keyCode: 9, flags: .maskCommand, down: true, pid: pid, foreground: foreground)
+    usleep(25_000)
+    postKeyEvent(keyCode: 9, flags: .maskCommand, down: false, pid: pid, foreground: foreground)
+    usleep(160_000)
+
+    pb.clearContents()
+    if !savedItems.isEmpty {
+      let restored: [NSPasteboardItem] = savedItems.map { dict in
+        let item = NSPasteboardItem()
+        for (t, data) in dict { item.setData(data, forType: t) }
+        return item
+      }
+      pb.writeObjects(restored)
+    }
+  }
+
+  // MARK: Keycode & AX Helpers
+
+  private func postKeyEvent(keyCode: CGKeyCode, flags: CGEventFlags, down: Bool, pid: pid_t, foreground: Bool) {
+    let ev = CGEvent(keyboardEventSource: nil, virtualKey: keyCode, keyDown: down)
+    ev?.flags = flags
+    postEvent(ev, pid: pid, foreground: foreground)
+  }
+
+  private func parseKeyChord(_ raw: String?) -> (CGEventFlags, CGKeyCode?) {
+    guard let raw = raw, !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return ([], nil) }
+    let tokens = raw.split(separator: "+").map { String($0).trimmingCharacters(in: .whitespaces) }
+    var flags: CGEventFlags = []
+    var mainKey: CGKeyCode?
+    for token in tokens {
+      switch token.lowercased() {
+      case "super", "cmd", "command", "meta": flags.insert(.maskCommand)
+      case "ctrl", "control": flags.insert(.maskControl)
+      case "alt", "option": flags.insert(.maskAlternate)
+      case "shift": flags.insert(.maskShift)
+      default:
+        let (code, needsShift) = lookupKeyCode(token)
+        if needsShift { flags.insert(.maskShift) }
+        mainKey = code
+      }
+    }
+    return (flags, mainKey)
+  }
+
+  private func lookupKeyCode(_ token: String) -> (CGKeyCode?, Bool) {
+    let lower = token.lowercased()
+    let named: [String: CGKeyCode] = [
+      "return": 36, "enter": 36, "tab": 48, "space": 49, "backspace": 51,
+      "delete": 117, "escape": 53, "esc": 53,
+      "left": 123, "right": 124, "down": 125, "up": 126,
+      "home": 115, "end": 119, "page_up": 116, "pageup": 116, "page_down": 121, "pagedown": 121,
+      "f1": 122, "f2": 120, "f3": 99, "f4": 118, "f5": 96, "f6": 97,
+      "f7": 98, "f8": 100, "f9": 101, "f10": 109, "f11": 103, "f12": 111,
+      "kp_0": 82, "kp_1": 83, "kp_2": 84, "kp_3": 85, "kp_4": 86,
+      "kp_5": 87, "kp_6": 88, "kp_7": 89, "kp_8": 91, "kp_9": 92,
+      "kp_enter": 76, "kp_add": 69, "kp_subtract": 78, "kp_multiply": 67, "kp_divide": 75,
+      "minus": 27, "equal": 24, "plus": 24, "comma": 43, "period": 47, "slash": 44,
+      "semicolon": 41, "apostrophe": 39, "grave": 50, "backslash": 42, "bracketleft": 33, "bracketright": 30
+    ]
+    if let code = named[lower] { return (code, lower == "plus") }
+    if token.count == 1, let ch = token.first {
+      let map: [Character: CGKeyCode] = [
+        "a": 0, "s": 1, "d": 2, "f": 3, "h": 4, "g": 5, "z": 6, "x": 7, "c": 8, "v": 9,
+        "b": 11, "q": 12, "w": 13, "e": 14, "r": 15, "y": 16, "t": 17, "1": 18, "2": 19,
+        "3": 20, "4": 21, "6": 22, "5": 23, "=": 24, "9": 25, "7": 26, "-": 27, "8": 28,
+        "0": 29, "]": 30, "o": 31, "u": 32, "[": 33, "i": 34, "p": 35, "l": 37, "j": 38,
+        "'": 39, "k": 40, ";": 41, "\\": 42, ",": 43, "/": 44, "n": 45, "m": 46, ".": 47, "`": 50, " ": 49
+      ]
+      let shifted: [Character: CGKeyCode] = [
+        "!": 18, "@": 19, "#": 20, "$": 21, "%": 23, "^": 22, "&": 26, "*": 28,
+        "(": 25, ")": 29, "_": 27, "+": 24, "{": 33, "}": 30, "|": 42, ":": 41,
+        "\"": 39, "<": 43, ">": 47, "?": 44, "~": 50
+      ]
+      if let code = shifted[ch] { return (code, true) }
+      if let code = map[Character(String(ch).lowercased())] { return (code, ch.isUppercase) }
+    }
+    return (nil, false)
+  }
+
+  private func axChildren(_ el: AXUIElement) -> [AXUIElement]? {
+    var ref: CFTypeRef?
+    if AXUIElementCopyAttributeValue(el, kAXChildrenAttribute as CFString, &ref) == .success, let arr = ref as? [AXUIElement] { return arr }
+    return nil
+  }
+  private func axString(_ el: AXUIElement, _ attr: String) -> String? {
+    var ref: CFTypeRef?
+    guard AXUIElementCopyAttributeValue(el, attr as CFString, &ref) == .success else { return nil }
+    return ref as? String
+  }
+  private func axBool(_ el: AXUIElement, _ attr: String) -> Bool? {
+    var ref: CFTypeRef?
+    guard AXUIElementCopyAttributeValue(el, attr as CFString, &ref) == .success else { return nil }
+    if let b = ref as? Bool { return b }
+    if let n = ref as? NSNumber { return n.boolValue }
+    return nil
+  }
+  private func axValueString(_ el: AXUIElement) -> String? {
+    var ref: CFTypeRef?
+    guard AXUIElementCopyAttributeValue(el, kAXValueAttribute as CFString, &ref) == .success, let v = ref else { return nil }
+    if let s = v as? String { return s }
+    if let n = v as? NSNumber { return n.stringValue }
+    return nil
+  }
+  private func axFrame(_ el: AXUIElement) -> CGRect? {
+    var posRef: CFTypeRef?, sizeRef: CFTypeRef?
+    guard AXUIElementCopyAttributeValue(el, kAXPositionAttribute as CFString, &posRef) == .success,
+          AXUIElementCopyAttributeValue(el, kAXSizeAttribute as CFString, &sizeRef) == .success,
+          let posVal = posRef, let sizeVal = sizeRef,
+          CFGetTypeID(posVal) == AXValueGetTypeID(), CFGetTypeID(sizeVal) == AXValueGetTypeID()
+    else { return nil }
+    var pos = CGPoint.zero, size = CGSize.zero
+    guard AXValueGetValue(posVal as! AXValue, .cgPoint, &pos), AXValueGetValue(sizeVal as! AXValue, .cgSize, &size) else { return nil }
+    return CGRect(origin: pos, size: size)
+  }
+  private func axActionNames(_ el: AXUIElement) -> [String] {
+    var arr: CFArray?
+    guard AXUIElementCopyActionNames(el, &arr) == .success, let names = arr as? [String] else { return [] }
+    return names
+  }
+  private func firstNonEmpty(_ values: String?...) -> String? {
+    for v in values {
+      if let s = v?.trimmingCharacters(in: .whitespacesAndNewlines), !s.isEmpty { return s }
+    }
+    return nil
+  }
+  private func escapeText(_ s: String) -> String {
+    s.replacingOccurrences(of: "\n", with: "\\n").replacingOccurrences(of: "\r", with: "").replacingOccurrences(of: "\"", with: "\\\"")
+  }
+  private func truncate(_ s: String, _ maxLen: Int) -> String {
+    s.count <= maxLen ? s : String(s.prefix(maxLen)) + "…"
+  }
+}

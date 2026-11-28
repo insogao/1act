@@ -1,0 +1,36 @@
+{
+  "manifest_version": 3,
+  "name": "1Act Browser Bridge",
+  "version": "1.0.0",
+  "description": "MV3 Chrome Extension for 1Act Browser Use: colored Tab Groups, dynamic SVG favicon pointer/status badges, background auto-muting, non-activating chrome.debugger CDP control, and 240Hz spring/Bezier simulated cursor.",
+  "minimum_chrome_version": "116",
+  "icons": {
+    "16": "icons/icon16.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  },
+  "permissions": [
+    "alarms",
+    "debugger",
+    "scripting",
+    "storage",
+    "tabGroups",
+    "tabs",
+    "webNavigation"
+  ],
+  "host_permissions": [
+    "<all_urls>"
+  ],
+  "background": {
+    "service_worker": "background.js",
+    "type": "module"
+  },
+  "action": {
+    "default_title": "1Act Browser Bridge",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "48": "icons/icon48.png",
+      "128": "icons/icon128.png"
+    }
+  }
+}

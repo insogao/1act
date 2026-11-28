@@ -1,0 +1,612 @@
+/**
+ * 1Act MV3 Chrome Extension Background Service Worker.
+ * - Connects to local 1Act WebSocket bridge (ws://127.0.0.1:18923) with alarm keepalive
+ * - Colored Chrome Tab Groups (default "1Act", dynamic rename via nameSession, ungrouping on cleanup)
+ * - Claiming existing user tabs WITHOUT moving them into agent group
+ * - Non-activating window/tab creation (focused: false, active: false)
+ * - Direct CDP control via chrome.debugger (1.3) on background tabs
+ * - Dynamic SVG favicon pointer / deliverable (green) / handoff (yellow) badges
+ * - Automatic background tab muting & unmuting on release
+ * - Observed-tab tracking so 240Hz simulated cursor animates only when visible to user
+ * - Debugger detach interruption detection (canceled_by_user)
+ * - Safe idle hot-reload (`reload_extension`) & fast 500ms initial reconnect
+ */
+
+const BRIDGE_URL = "ws://127.0.0.1:18923";
+const GROUP_COLORS = ["grey", "blue", "red", "yellow", "green", "pink", "purple", "cyan", "orange"];
+const DEFAULT_GROUP_TITLE = "1Act";
+
+let ws = null;
+let reconnectTimer = null;
+let fastReconnectAttempts = 0;
+let moveSequence = 1;
+let activeRpcCount = 0;
+let pendingReload = false;
+let pendingReloadReason = null;
+
+const attachedTabs = new Set(); // tabIds with chrome.debugger attached
+const managedGroupIds = new Set(); // Chrome group IDs created by 1Act
+const sessionGroupTitles = new Map(); // sessionId -> title
+const agentTabsBySession = new Map(); // sessionId -> Set<tabId>
+const tabLeases = new Map(); // tabId -> { sessionId, origin: "agent"|"user", marked?: "deliverable"|"handoff" }
+const mutedByUs = new Set(); // tabIds muted by this extension
+const unseenFinalizedBadges = new Map(); // tabId -> "deliverable"|"handoff"
+const cursorWaiters = new Map(); // moveSequence -> { resolve, timer }
+
+// Track observed tabs (active tab in a focused normal window)
+let focusedWindowId = chrome.windows.WINDOW_ID_NONE;
+const activeTabByWindow = new Map();
+
+async function refreshObservedState() {
+  try {
+    const wins = await chrome.windows.getAll({ populate: true, windowTypes: ["normal"] });
+    focusedWindowId = chrome.windows.WINDOW_ID_NONE;
+    activeTabByWindow.clear();
+    for (const w of wins) {
+      if (w.focused && w.state !== "minimized") focusedWindowId = w.id;
+      const active = w.tabs?.find((t) => t.active);
+      if (active) activeTabByWindow.set(w.id, active.id);
+    }
+  } catch {
+    // ignore
+  }
+}
+
+async function isTabObserved(tabId) {
+  try {
+    const tab = await chrome.tabs.get(tabId);
+    if (!tab.active) return false;
+    const win = await chrome.windows.get(tab.windowId);
+    return win.type === "normal" && win.state !== "minimized";
+  } catch {
+    return false;
+  }
+}
+
+// --- Favicon Helper ---
+async function fetchFaviconDataUrl(pageUrl) {
+  try {
+    const tabIconUrl = chrome.runtime.getURL(`/_favicon/?pageUrl=${encodeURIComponent(pageUrl)}&size=32`);
+    const resp = await fetch(tabIconUrl);
+    if (!resp.ok) return null;
+    const buf = await resp.arrayBuffer();
+    const bytes = new Uint8Array(buf);
+    let bin = "";
+    for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+    return `data:${resp.headers.get("content-type") || "image/png"};base64,${btoa(bin)}`;
+  } catch {
+    return null;
+  }
+}
+
+async function ensureContentScript(tabId) {
+  try {
+    await chrome.scripting.executeScript({
+      target: { tabId },
+      files: ["content-1act.js"],
+    });
+  } catch {
+    // chrome:// or restricted pages
+  }
+}
+
+async function sendFaviconBadge(tabId, badge) {
+  try {
+    const tab = await chrome.tabs.get(tabId);
+    await ensureContentScript(tabId);
+    const faviconDataUrl = badge === "clear" ? null : await fetchFaviconDataUrl(tab.url || "");
+    await chrome.tabs.sendMessage(tabId, {
+      type: "TAB_FAVICON_BADGE",
+      badge,
+      faviconDataUrl,
+    });
+  } catch {
+    // ignore
+  }
+}
+
+// --- Tab Groups Manager ---
+function randomColor() {
+  return GROUP_COLORS[Math.floor(Math.random() * GROUP_COLORS.length)];
+}
+
+async function ensureAgentTabGroup(sessionId, tabId) {
+  const existingSet = agentTabsBySession.get(sessionId) || new Set();
+  const title = sessionGroupTitles.get(sessionId) || DEFAULT_GROUP_TITLE;
+
+  // Check if any existing tab in this session already belongs to a managed group
+  for (const existingId of existingSet) {
+    if (existingId === tabId) continue;
+    try {
+      const t = await chrome.tabs.get(existingId);
+      if (t.groupId !== chrome.tabGroups.TAB_GROUP_ID_NONE && managedGroupIds.has(t.groupId)) {
+        await chrome.tabs.group({ groupId: t.groupId, tabIds: [tabId] });
+        return t.groupId;
+      }
+    } catch {
+      existingSet.delete(existingId);
+    }
+  }
+
+  // Create a new colored tab group in the tab's window
+  const tab = await chrome.tabs.get(tabId);
+  const groupId = await chrome.tabs.group({
+    createProperties: { windowId: tab.windowId },
+    tabIds: [tabId],
+  });
+  managedGroupIds.add(groupId);
+  await chrome.tabGroups.update(groupId, { color: randomColor(), title });
+  return groupId;
+}
+
+async function setSessionGroupTitle(sessionId, title) {
+  const clean = String(title || DEFAULT_GROUP_TITLE).trim() || DEFAULT_GROUP_TITLE;
+  sessionGroupTitles.set(sessionId, clean);
+  const tabSet = agentTabsBySession.get(sessionId);
+  if (!tabSet) return;
+  const updatedGroups = new Set();
+  for (const tid of tabSet) {
+    try {
+      const t = await chrome.tabs.get(tid);
+      if (t.groupId !== chrome.tabGroups.TAB_GROUP_ID_NONE && managedGroupIds.has(t.groupId) && !updatedGroups.has(t.groupId)) {
+        updatedGroups.add(t.groupId);
+        await chrome.tabGroups.update(t.groupId, { title: clean });
+      }
+    } catch {
+      // ignore
+    }
+  }
+}
+
+// --- Debugger Attachment & Background Muting ---
+async function ensureDebugger(tabId) {
+  if (attachedTabs.has(tabId)) return;
+  await chrome.debugger.attach({ tabId }, "1.3");
+  attachedTabs.add(tabId);
+  await chrome.debugger.sendCommand({ tabId }, "Accessibility.enable").catch(() => {});
+  await chrome.debugger.sendCommand({ tabId }, "DOM.enable").catch(() => {});
+  await chrome.debugger.sendCommand({ tabId }, "Page.enable").catch(() => {});
+}
+
+async function cdpSend(tabId, method, params = {}) {
+  await ensureDebugger(tabId);
+  return chrome.debugger.sendCommand({ tabId }, method, params);
+}
+
+async function muteIfBackground(tabId) {
+  try {
+    const tab = await chrome.tabs.get(tabId);
+    if (!tab.active && !tab.mutedInfo?.muted) {
+      await chrome.tabs.update(tabId, { muted: true });
+      mutedByUs.add(tabId);
+    }
+  } catch {
+    // ignore
+  }
+}
+
+async function restoreMute(tabId) {
+  if (!mutedByUs.has(tabId)) return;
+  mutedByUs.delete(tabId);
+  try {
+    const tab = await chrome.tabs.get(tabId);
+    if (tab.mutedInfo?.reason === "extension" && tab.mutedInfo?.extensionId === chrome.runtime.id) {
+      await chrome.tabs.update(tabId, { muted: false });
+    }
+  } catch {
+    // ignore
+  }
+}
+
+// --- Simulated Cursor Control ---
+async function animateCursorOnTab(tabId, x, y, { pulseClick = false } = {}) {
+  const observed = await isTabObserved(tabId);
+  if (!observed) return; // Zero-wait bypass for unobserved background tabs
+
+  await ensureContentScript(tabId);
+  const seq = ++moveSequence;
+  const arrival = new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      cursorWaiters.delete(seq);
+      resolve();
+    }, 1500);
+    cursorWaiters.set(seq, { resolve, timer });
+  });
+
+  await chrome.tabs
+    .sendMessage(tabId, {
+      type: "AGENT_CURSOR_STATE",
+      state: {
+        isVisible: true,
+        animateMovement: true,
+        moveSequence: seq,
+        target: { x, y },
+        pulseClick,
+      },
+    })
+    .catch(() => {
+      const w = cursorWaiters.get(seq);
+      if (w) {
+        clearTimeout(w.timer);
+        cursorWaiters.delete(seq);
+        w.resolve();
+      }
+    });
+
+  await arrival;
+}
+
+async function hideCursorOnTab(tabId) {
+  await chrome.tabs
+    .sendMessage(tabId, {
+      type: "AGENT_CURSOR_STATE",
+      state: { isVisible: false },
+    })
+    .catch(() => {});
+}
+
+// --- RPC Command Handlers ---
+async function findTargetWindowId() {
+  const wins = await chrome.windows.getAll({ windowTypes: ["normal"] });
+  const focused = wins.find((w) => w.focused && w.state !== "minimized");
+  if (focused) return focused.id;
+  if (wins.length > 0) return wins[0].id;
+  // Never steal focus when creating a fallback window!
+  const created = await chrome.windows.create({ focused: false, type: "normal", url: "about:blank" });
+  return created.id;
+}
+
+async function handleRpc(method, params = {}) {
+  switch (method) {
+    case "ping":
+      return { ok: true, extensionId: chrome.runtime.id, version: chrome.runtime.getManifest().version };
+
+    case "listTabs": {
+      const all = await chrome.tabs.query({});
+      return all.map((t) => {
+        const lease = tabLeases.get(t.id);
+        return {
+          id: `chrome-tab-${t.id}`,
+          providerTabId: t.id,
+          windowId: t.windowId,
+          title: t.title || "",
+          url: t.url || "",
+          active: t.active,
+          groupId: t.groupId,
+          sessionControlled: Boolean(lease),
+          origin: lease?.origin || "user",
+          marked: lease?.marked || null,
+        };
+      });
+    }
+
+    case "createTab": {
+      const sessionId = params.sessionId || "default";
+      if (params.sessionName) {
+        sessionGroupTitles.set(sessionId, params.sessionName);
+      }
+      const windowId = await findTargetWindowId();
+      // Non-activating tab creation (active: false)
+      const tab = await chrome.tabs.create({
+        windowId,
+        url: params.url || "about:blank",
+        active: false,
+      });
+
+      if (!agentTabsBySession.has(sessionId)) agentTabsBySession.set(sessionId, new Set());
+      agentTabsBySession.get(sessionId).add(tab.id);
+      tabLeases.set(tab.id, { sessionId, origin: "agent" });
+
+      await ensureAgentTabGroup(sessionId, tab.id).catch(() => {});
+      await muteIfBackground(tab.id);
+      await ensureDebugger(tab.id);
+      await sendFaviconBadge(tab.id, "active");
+
+      return {
+        id: `chrome-tab-${tab.id}`,
+        providerTabId: tab.id,
+        windowId: tab.windowId,
+        title: tab.title || "",
+        url: tab.url || params.url || "about:blank",
+      };
+    }
+
+    case "claimTab": {
+      const tabId = Number(params.providerTabId);
+      const sessionId = params.sessionId || "default";
+      const tab = await chrome.tabs.get(tabId);
+      if ((tab.url || "").startsWith("chrome://") || (tab.url || "").startsWith("chrome-extension://")) {
+        throw new Error("Cannot control internal chrome:// pages.");
+      }
+      // Claim existing user tab WITHOUT moving it into an agent tab group
+      tabLeases.set(tabId, { sessionId, origin: "user" });
+      await ensureDebugger(tabId);
+      await sendFaviconBadge(tabId, "active");
+      return {
+        id: `chrome-tab-${tab.id}`,
+        providerTabId: tab.id,
+        windowId: tab.windowId,
+        title: tab.title || "",
+        url: tab.url || "",
+      };
+    }
+
+    case "nameSession": {
+      await setSessionGroupTitle(params.sessionId || "default", params.name);
+      return { ok: true };
+    }
+
+    case "focusTab": {
+      const tabId = Number(params.providerTabId);
+      const tab = await chrome.tabs.get(tabId);
+      await chrome.windows.update(tab.windowId, { focused: true });
+      await chrome.tabs.update(tabId, { active: true });
+      return { ok: true };
+    }
+
+    case "markTab": {
+      const tabId = Number(params.providerTabId);
+      const kind = params.kind; // "deliverable" | "handoff"
+      const lease = tabLeases.get(tabId);
+      if (lease) lease.marked = kind;
+      return { ok: true };
+    }
+
+    case "closeTab": {
+      const tabId = Number(params.providerTabId);
+      tabLeases.delete(tabId);
+      if (attachedTabs.has(tabId)) {
+        attachedTabs.delete(tabId);
+        await chrome.debugger.detach({ tabId }).catch(() => {});
+      }
+      await chrome.tabs.remove(tabId).catch(() => {});
+      return { ok: true };
+    }
+
+    case "turnEnded": {
+      const sessionId = params.sessionId || "default";
+      const closedTabIds = [];
+      for (const [tabId, lease] of Array.from(tabLeases.entries())) {
+        if (lease.sessionId !== sessionId) continue;
+        await hideCursorOnTab(tabId);
+        await restoreMute(tabId);
+
+        if (lease.origin === "agent" && !lease.marked) {
+          // Close unmarked temporary agent tabs at turn end
+          if (attachedTabs.has(tabId)) {
+            attachedTabs.delete(tabId);
+            await chrome.debugger.detach({ tabId }).catch(() => {});
+          }
+          await chrome.tabs.remove(tabId).catch(() => {});
+          tabLeases.delete(tabId);
+          agentTabsBySession.get(sessionId)?.delete(tabId);
+          closedTabIds.push(tabId);
+        } else {
+          // Keep deliverable/handoff or claimed user tabs open; detach debugger & show badge if unseen
+          if (attachedTabs.has(tabId)) {
+            attachedTabs.delete(tabId);
+            await chrome.debugger.detach({ tabId }).catch(() => {});
+          }
+          const observed = await isTabObserved(tabId);
+          if (lease.marked && !observed) {
+            unseenFinalizedBadges.set(tabId, lease.marked);
+            await sendFaviconBadge(tabId, lease.marked);
+          } else {
+            await sendFaviconBadge(tabId, "clear");
+          }
+          if (lease.origin === "user") {
+            tabLeases.delete(tabId);
+          }
+        }
+      }
+      return { ok: true, closedTabIds };
+    }
+
+    case "cdp": {
+      const tabId = Number(params.providerTabId);
+      return cdpSend(tabId, params.cdpMethod, params.cdpParams || {});
+    }
+
+    case "moveCursor": {
+      await animateCursorOnTab(Number(params.providerTabId), Number(params.x), Number(params.y), {
+        pulseClick: Boolean(params.pulseClick),
+      });
+      return { ok: true };
+    }
+
+    case "captureScreenshot": {
+      const tabId = Number(params.providerTabId);
+      const format = params.format || "jpeg";
+      const quality = params.quality ?? 80;
+      const res = await cdpSend(tabId, "Page.captureScreenshot", {
+        format,
+        ...(format === "jpeg" ? { quality } : {}),
+      });
+      return { data: res.data, format };
+    }
+
+    case "navigate": {
+      const tabId = Number(params.providerTabId);
+      await cdpSend(tabId, "Page.navigate", { url: String(params.url) });
+      // Wait briefly for navigation commit
+      await new Promise((r) => setTimeout(r, 450));
+      await sendFaviconBadge(tabId, "active");
+      const tab = await chrome.tabs.get(tabId);
+      return { url: tab.url, title: tab.title };
+    }
+
+    case "getTabMeta": {
+      const tab = await chrome.tabs.get(Number(params.providerTabId));
+      return { id: `chrome-tab-${tab.id}`, providerTabId: tab.id, title: tab.title || "", url: tab.url || "" };
+    }
+
+    default:
+      throw new Error(`Unknown extension RPC method: ${method}`);
+  }
+}
+
+// --- Chrome Event Listeners ---
+chrome.runtime.onMessage.addListener((msg) => {
+  if (msg.type === "AGENT_CURSOR_ARRIVED") {
+    const w = cursorWaiters.get(msg.moveSequence);
+    if (w) {
+      clearTimeout(w.timer);
+      cursorWaiters.delete(msg.moveSequence);
+      w.resolve();
+    }
+  }
+});
+
+chrome.tabs.onActivated.addListener(async ({ tabId }) => {
+  await refreshObservedState();
+  if (unseenFinalizedBadges.has(tabId)) {
+    unseenFinalizedBadges.delete(tabId);
+    await sendFaviconBadge(tabId, "clear");
+  }
+  if (tabLeases.has(tabId)) {
+    await sendFaviconBadge(tabId, "active");
+  }
+});
+
+chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
+  if (changeInfo.status === "complete" && tabLeases.has(tabId)) {
+    sendFaviconBadge(tabId, "active");
+  }
+});
+
+chrome.tabs.onRemoved.addListener((tabId) => {
+  attachedTabs.delete(tabId);
+  tabLeases.delete(tabId);
+  mutedByUs.delete(tabId);
+  unseenFinalizedBadges.delete(tabId);
+  for (const set of agentTabsBySession.values()) set.delete(tabId);
+});
+
+chrome.tabGroups.onRemoved.addListener((group) => {
+  managedGroupIds.delete(group.id);
+});
+
+chrome.debugger.onDetach.addListener((source, reason) => {
+  if (source.tabId) {
+    attachedTabs.delete(source.tabId);
+    hideCursorOnTab(source.tabId);
+    if (reason === "canceled_by_user") {
+      sendWsEvent("tabDetached", { providerTabId: source.tabId, reason });
+    }
+  }
+});
+
+// --- Safe Idle Hot-Reload ---
+function executeReload(reason = "reload_extension") {
+  pendingReload = false;
+  pendingReloadReason = null;
+  sendWsEvent("reloading", { reason, timestamp: Date.now() });
+  // Yield briefly so the "reloading" ack flushes over WebSocket before reloading
+  setTimeout(() => {
+    chrome.runtime.reload();
+  }, 40);
+}
+
+function requestSafeReload(reason = "reload_extension") {
+  if (activeRpcCount <= 0) {
+    executeReload(reason);
+  } else {
+    pendingReload = true;
+    pendingReloadReason = reason;
+  }
+}
+
+chrome.runtime.onUpdateAvailable.addListener(() => {
+  requestSafeReload("update_available");
+});
+
+// --- WebSocket Bridge to Local 1Act Daemon ---
+function sendWsEvent(event, data) {
+  if (ws && ws.readyState === WebSocket.OPEN) {
+    ws.send(JSON.stringify({ event, data }));
+  }
+}
+
+function connectBridge() {
+  if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) return;
+  try {
+    ws = new WebSocket(BRIDGE_URL);
+    ws.onopen = () => {
+      fastReconnectAttempts = 0;
+      ws.send(
+        JSON.stringify({
+          event: "hello",
+          data: {
+            extensionId: chrome.runtime.id,
+            version: chrome.runtime.getManifest().version,
+          },
+        })
+      );
+    };
+    ws.onmessage = async (ev) => {
+      let msg;
+      try {
+        msg = JSON.parse(String(ev.data));
+      } catch {
+        return;
+      }
+
+      if (msg.event === "reload_extension") {
+        const reason = msg.data?.changedFile
+          ? `file_changed:${msg.data.changedFile}`
+          : msg.data?.manual
+            ? "manual"
+            : "reload_extension";
+        requestSafeReload(reason);
+        return;
+      }
+
+      if (!msg.id || !msg.method) return;
+      activeRpcCount++;
+      try {
+        const result = await handleRpc(msg.method, msg.params || {});
+        ws?.send(JSON.stringify({ id: msg.id, result }));
+      } catch (err) {
+        ws?.send(
+          JSON.stringify({
+            id: msg.id,
+            error: err instanceof Error ? err.message : String(err),
+          })
+        );
+      } finally {
+        activeRpcCount = Math.max(0, activeRpcCount - 1);
+        if (pendingReload && activeRpcCount === 0) {
+          executeReload(pendingReloadReason || "deferred_idle");
+        }
+      }
+    };
+    ws.onclose = () => {
+      ws = null;
+      scheduleReconnect();
+    };
+    ws.onerror = () => {
+      ws?.close();
+    };
+  } catch {
+    scheduleReconnect();
+  }
+}
+
+function scheduleReconnect() {
+  if (reconnectTimer) return;
+  // Fast initial retry (500ms) right after reload/startup, then 2000ms steady-state
+  const delayMs = fastReconnectAttempts < 5 ? 500 : 2000;
+  fastReconnectAttempts++;
+  reconnectTimer = setTimeout(() => {
+    reconnectTimer = null;
+    connectBridge();
+  }, delayMs);
+}
+
+chrome.alarms.create("oneact-keepalive", { periodInMinutes: 0.4 });
+chrome.alarms.onAlarm.addListener((alarm) => {
+  if (alarm.name === "oneact-keepalive") connectBridge();
+});
+
+refreshObservedState();
+connectBridge();

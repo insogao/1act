@@ -1,0 +1,9 @@
+node_modules/
+.DS_Store
+native/mac/*.app/
+native/mac/.build/
+test-results/
+*.log
+.env
+.env.*
+!.env.example

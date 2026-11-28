@@ -1,0 +1,1013 @@
+import Cocoa
+import ImageIO
+import QuartzCore
+
+/// Native `PIPStackController` & `PIPStackWindow` for 1Act:
+/// - Non-activating borderless floating NSPanel (styleMask: .nonactivatingPanel | .borderless)
+/// - Multi-card stack (up to 5 presentations: Browser Use cards + Computer Use live streams)
+/// - Default maxDisplaySize = 200 pt (clamped [100, 400] pt, persisted in UserDefaults)
+/// - 4 invisible 14x14 pt corner resize handles with genuine macOS diagonal resize cursors
+/// - Drag anywhere (> 4.0 pt threshold) to reposition stack
+/// - Click background card -> promotes to front of stack (no AI pause)
+/// - Click lead card (or top-right Focus button) -> focuses underlying Chrome tab / IAB / macOS app window (AI KEEPS OPERATING!)
+/// - Hover-only top-right buttons (Focus + Hide `✕` with native NSMenu) and bottom-left frosted target badge pill ("Chrome · <title>" / "App · <title>")
+/// - Computer Use completion effect: 0.17 dark scrim (0.35s) -> app icon (1.0s) -> white checkmark -> 30s auto-expire
+final class PIPStackCard {
+  let presentationId: String
+  var mode: String // "chrome" | "iab" | "browser" | "app"
+  var title: String
+  var pid: pid_t?
+  var appIcon: NSImage?
+  var aspectRatio: CGFloat = 16.0 / 10.0
+  var completed: Bool = false
+  var expireWorkItem: DispatchWorkItem?
+
+  let containerLayer = CALayer()
+  let imageLayer = CALayer()
+  let cursorLayer = CAShapeLayer()
+  let cursorGlowLayer = CAShapeLayer()
+  let scrimLayer = CALayer()
+  let completionIconLayer = CALayer()
+  let checkmarkLayer = CAShapeLayer()
+
+  var lastNormCursor: CGPoint?
+
+  var badgeText: String {
+    let prefix: String
+    switch mode.lowercased() {
+    case "chrome":
+      prefix = "Chrome"
+    case "iab":
+      prefix = "IAB"
+    case "app":
+      prefix = "App"
+    default:
+      prefix = "Browser"
+    }
+    let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+    if cleanTitle.isEmpty || cleanTitle.caseInsensitiveCompare(prefix) == .orderedSame {
+      return prefix
+    }
+    return "\(prefix) · \(cleanTitle)"
+  }
+
+  init(presentationId: String, mode: String, title: String, pid: pid_t? = nil, appIcon: NSImage? = nil) {
+    self.presentationId = presentationId
+    self.mode = mode
+    self.title = title
+    self.pid = pid
+    self.appIcon = appIcon
+    setupLayers()
+  }
+
+  private func setupLayers() {
+    containerLayer.cornerRadius = 12
+    containerLayer.masksToBounds = true
+    containerLayer.backgroundColor = NSColor(calibratedWhite: 0.10, alpha: 0.96).cgColor
+    containerLayer.borderWidth = 1.0
+    containerLayer.borderColor = NSColor(calibratedWhite: 1.0, alpha: 0.18).cgColor
+    containerLayer.shadowColor = NSColor.black.cgColor
+    containerLayer.shadowOpacity = 0.42
+    containerLayer.shadowRadius = 12
+    containerLayer.shadowOffset = CGSize(width: 0, height: -4)
+
+    imageLayer.contentsGravity = .resize
+    imageLayer.masksToBounds = true
+    containerLayer.addSublayer(imageLayer)
+
+    // Glowing simulated cursor rendered cleanly inside the card
+    cursorGlowLayer.path = CGPath(ellipseIn: CGRect(x: -10, y: -10, width: 20, height: 20), transform: nil)
+    cursorGlowLayer.fillColor = NSColor(calibratedRed: 0.2, green: 0.61, blue: 1.0, alpha: 0.26).cgColor
+    cursorGlowLayer.opacity = 0
+    containerLayer.addSublayer(cursorGlowLayer)
+
+    let ptr = CGMutablePath()
+    ptr.move(to: CGPoint(x: 0, y: 0))
+    ptr.addLine(to: CGPoint(x: 0, y: -14))
+    ptr.addLine(to: CGPoint(x: 3.6, y: -10.8))
+    ptr.addLine(to: CGPoint(x: 6.2, y: -16.0))
+    ptr.addLine(to: CGPoint(x: 8.4, y: -15.0))
+    ptr.addLine(to: CGPoint(x: 5.8, y: -9.8))
+    ptr.addLine(to: CGPoint(x: 10.4, y: -9.8))
+    ptr.closeSubpath()
+    cursorLayer.path = ptr
+    cursorLayer.fillColor = NSColor(calibratedRed: 0.12, green: 0.56, blue: 1.0, alpha: 1.0).cgColor
+    cursorLayer.strokeColor = NSColor.white.cgColor
+    cursorLayer.lineWidth = 1.3
+    cursorLayer.lineJoin = .round
+    cursorLayer.opacity = 0
+    containerLayer.addSublayer(cursorLayer)
+
+    // Completion effect scrim & badge
+    scrimLayer.backgroundColor = NSColor.black.cgColor
+    scrimLayer.opacity = 0
+    containerLayer.addSublayer(scrimLayer)
+
+    completionIconLayer.contentsGravity = .resizeAspect
+    completionIconLayer.opacity = 0
+    containerLayer.addSublayer(completionIconLayer)
+
+    let check = CGMutablePath()
+    check.move(to: CGPoint(x: -10, y: 0))
+    check.addLine(to: CGPoint(x: -3, y: -7))
+    check.addLine(to: CGPoint(x: 11, y: 8))
+    checkmarkLayer.path = check
+    checkmarkLayer.strokeColor = NSColor.white.cgColor
+    checkmarkLayer.fillColor = NSColor.clear.cgColor
+    checkmarkLayer.lineWidth = 3.2
+    checkmarkLayer.lineCap = .round
+    checkmarkLayer.lineJoin = .round
+    checkmarkLayer.opacity = 0
+    containerLayer.addSublayer(checkmarkLayer)
+  }
+
+  func layoutSublayers(size: CGSize) {
+    CATransaction.begin()
+    CATransaction.setDisableActions(true)
+    imageLayer.frame = CGRect(origin: .zero, size: size)
+    scrimLayer.frame = CGRect(origin: .zero, size: size)
+    completionIconLayer.frame = CGRect(x: (size.width - 42) / 2, y: (size.height - 42) / 2, width: 42, height: 42)
+    checkmarkLayer.position = CGPoint(x: size.width / 2, y: size.height / 2)
+    if let norm = lastNormCursor {
+      let pt = CGPoint(x: norm.x * size.width, y: (1.0 - norm.y) * size.height)
+      cursorLayer.position = pt
+      cursorGlowLayer.position = pt
+    }
+    CATransaction.commit()
+  }
+
+  func updateImage(_ cgImage: CGImage) {
+    if cgImage.width > 0 && cgImage.height > 0 {
+      let ar = CGFloat(cgImage.width) / CGFloat(cgImage.height)
+      aspectRatio = max(0.75, min(2.2, ar))
+    }
+    CATransaction.begin()
+    CATransaction.setDisableActions(true)
+    imageLayer.contents = cgImage
+    CATransaction.commit()
+  }
+
+  func animateCursor(nx: Double, ny: Double, click: Bool) {
+    let clamped = CGPoint(x: max(0, min(1, nx)), y: max(0, min(1, ny)))
+    let size = containerLayer.bounds.size
+    guard size.width > 1 && size.height > 1 else {
+      lastNormCursor = clamped
+      return
+    }
+    let startPt = lastNormCursor.map { CGPoint(x: $0.x * size.width, y: (1.0 - $0.y) * size.height) }
+      ?? CGPoint(x: size.width * 0.5, y: size.height * 0.5)
+    let endPt = CGPoint(x: clamped.x * size.width, y: (1.0 - clamped.y) * size.height)
+    lastNormCursor = clamped
+
+    CATransaction.begin()
+    CATransaction.setDisableActions(true)
+    cursorLayer.opacity = 1
+    cursorGlowLayer.opacity = 1
+    CATransaction.commit()
+
+    let anim = CABasicAnimation(keyPath: "position")
+    anim.fromValue = NSValue(point: startPt)
+    anim.toValue = NSValue(point: endPt)
+    anim.duration = 0.22
+    anim.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+    cursorLayer.add(anim, forKey: "glide")
+    cursorGlowLayer.add(anim, forKey: "glide")
+    cursorLayer.position = endPt
+    cursorGlowLayer.position = endPt
+
+    if click {
+      DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) { [weak self] in
+        let bounce = CAKeyframeAnimation(keyPath: "transform.scale")
+        bounce.values = [1.0, 0.78, 1.0]
+        bounce.duration = 0.16
+        self?.cursorLayer.add(bounce, forKey: "click")
+      }
+    }
+  }
+
+  func showCompletionEffect(onExpire: @escaping () -> Void) {
+    completed = true
+    expireWorkItem?.cancel()
+
+    CATransaction.begin()
+    CATransaction.setDisableActions(true)
+    cursorLayer.opacity = 0
+    cursorGlowLayer.opacity = 0
+    CATransaction.commit()
+
+    // Completion effect: 0.17 scrim fade (0.35s) -> icon (1.0s) -> white checkmark -> 30s auto-expire
+    let scrimAnim = CABasicAnimation(keyPath: "opacity")
+    scrimAnim.fromValue = 0.0
+    scrimAnim.toValue = 0.17
+    scrimAnim.duration = 0.35
+    scrimAnim.timingFunction = CAMediaTimingFunction(name: .easeOut)
+    scrimLayer.add(scrimAnim, forKey: "completion-scrim-fade")
+    scrimLayer.opacity = 0.17
+
+    if let icon = appIcon, let cg = icon.cgImage(forProposedRect: nil, context: nil, hints: nil) {
+      completionIconLayer.contents = cg
+      let iconFade = CABasicAnimation(keyPath: "opacity")
+      iconFade.fromValue = 0.0
+      iconFade.toValue = 1.0
+      iconFade.duration = 0.35
+      completionIconLayer.add(iconFade, forKey: "completion-icon-fade")
+      completionIconLayer.opacity = 1.0
+
+      DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
+        guard let self = self, self.completed else { return }
+        let dim = CABasicAnimation(keyPath: "opacity")
+        dim.fromValue = 1.0
+        dim.toValue = 0.25
+        dim.duration = 0.25
+        self.completionIconLayer.add(dim, forKey: "dim")
+        self.completionIconLayer.opacity = 0.25
+        self.checkmarkLayer.opacity = 1.0
+      }
+    } else {
+      checkmarkLayer.opacity = 1.0
+    }
+
+    let expire = DispatchWorkItem {
+      onExpire()
+    }
+    expireWorkItem = expire
+    DispatchQueue.main.asyncAfter(deadline: .now() + 30.0, execute: expire)
+  }
+}
+
+/// First-click-responsive circular translucent SF Symbol button for the PiP hover bar.
+private final class PIPHoverButton: NSButton {
+  override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
+    return true
+  }
+
+  init(symbolName: String, tooltipText: String, target: AnyObject?, action: Selector?) {
+    super.init(frame: NSRect(x: 0, y: 0, width: 22, height: 22))
+    self.isBordered = false
+    self.title = ""
+    self.toolTip = tooltipText
+    self.target = target
+    self.action = action
+    self.wantsLayer = true
+    self.focusRingType = .none
+    self.imagePosition = .imageOnly
+    self.imageScaling = .scaleProportionallyDown
+
+    if let sym = NSImage(systemSymbolName: symbolName, accessibilityDescription: tooltipText) {
+      let cfg = NSImage.SymbolConfiguration(pointSize: 10.5, weight: .semibold)
+      self.image = sym.withSymbolConfiguration(cfg) ?? sym
+    }
+    self.contentTintColor = .white
+
+    layer?.backgroundColor = NSColor(calibratedWhite: 0.10, alpha: 0.82).cgColor
+    layer?.cornerRadius = 11.0
+    layer?.borderWidth = 0.75
+    layer?.borderColor = NSColor(calibratedWhite: 1.0, alpha: 0.24).cgColor
+    layer?.zPosition = 960
+  }
+
+  required init?(coder: NSCoder) {
+    fatalError("init(coder:) has not been implemented")
+  }
+}
+
+/// Click-through frosted dark target badge pill shown at bottom-left on hover ("Chrome · <title>" / "App · <title>").
+private final class PIPTargetBadgeView: NSView {
+  private let blurView = NSVisualEffectView()
+  private let label = NSTextField(labelWithString: "")
+
+  override func hitTest(_ point: NSPoint) -> NSView? {
+    return nil // Pass clicks/drags straight through to card
+  }
+
+  override init(frame frameRect: NSRect) {
+    super.init(frame: frameRect)
+    wantsLayer = true
+    layer?.cornerRadius = 9.0
+    layer?.masksToBounds = true
+    layer?.borderWidth = 0.75
+    layer?.borderColor = NSColor(calibratedWhite: 1.0, alpha: 0.20).cgColor
+    layer?.backgroundColor = NSColor(calibratedWhite: 0.08, alpha: 0.72).cgColor
+    layer?.zPosition = 950
+
+    blurView.material = .hudWindow
+    blurView.blendingMode = .withinWindow
+    blurView.state = .active
+    blurView.appearance = NSAppearance(named: .darkAqua)
+    blurView.wantsLayer = true
+    blurView.alphaValue = 0.88
+    addSubview(blurView)
+
+    label.font = NSFont.systemFont(ofSize: 10.5, weight: .medium)
+    label.textColor = NSColor(calibratedWhite: 0.97, alpha: 0.96)
+    label.lineBreakMode = .byTruncatingTail
+    label.maximumNumberOfLines = 1
+    label.isBezeled = false
+    label.drawsBackground = false
+    label.isEditable = false
+    label.isSelectable = false
+    addSubview(label)
+  }
+
+  required init?(coder: NSCoder) {
+    fatalError("init(coder:) has not been implemented")
+  }
+
+  func setText(_ text: String, maxWidth: CGFloat) {
+    label.stringValue = text
+    let measured = label.sizeThatFits(NSSize(width: CGFloat.greatestFiniteMagnitude, height: 16))
+    let padX: CGFloat = 8.0
+    let pillW = min(maxWidth, max(44.0, ceil(measured.width) + padX * 2))
+    let pillH: CGFloat = 20.0
+    frame.size = NSSize(width: pillW, height: pillH)
+    blurView.frame = bounds
+    label.frame = NSRect(x: padX, y: 2.5, width: max(12.0, pillW - padX * 2), height: 15.0)
+  }
+}
+
+/// Interactive view handling hover-only Focus & Hide buttons, bottom-left target badge pill,
+/// 4-corner 14x14pt resize with genuine macOS diagonal cursors, >4pt drag repositioning,
+/// and click-to-promote / click-to-focus (WITHOUT stopping AI!).
+final class PIPStackContentView: NSView {
+  weak var controller: PIPStackController?
+
+  private let topHoverBarLayer = CAGradientLayer()
+  private let bottomHoverBarLayer = CAGradientLayer()
+  private lazy var focusButton = PIPHoverButton(
+    symbolName: "arrow.up.left.and.arrow.down.right",
+    tooltipText: "Focus window",
+    target: self,
+    action: #selector(handleFocusButtonClicked)
+  )
+  private lazy var hideButton = PIPHoverButton(
+    symbolName: "xmark",
+    tooltipText: "Hide",
+    target: self,
+    action: #selector(handleHideButtonClicked)
+  )
+  private let targetBadgeView = PIPTargetBadgeView(frame: .zero)
+
+  private var trackingArea: NSTrackingArea?
+  private var controlsVisible = false
+
+  // Cached fallback diagonal cursors for macOS < 15
+  private static let fallbackNWSECursor: NSCursor = PIPStackContentView.makeSymbolResizeCursor(
+    primary: "arrow.up.left.and.arrow.down.right",
+    secondary: "arrow.up.left.and.arrow.down.right"
+  )
+  private static let fallbackNESWCursor: NSCursor = PIPStackContentView.makeSymbolResizeCursor(
+    primary: "arrow.down.left.and.arrow.up.right",
+    secondary: "arrow.up.right.and.arrow.down.left"
+  )
+
+  private enum InteractionMode {
+    case none
+    case drag(startScreen: NSPoint, startOrigin: NSPoint, hitCardId: String?, moved: Bool)
+    case resize(corner: Int, startScreen: NSPoint, startMaxSize: CGFloat, startFrame: NSRect)
+  }
+  private var interaction: InteractionMode = .none
+
+  override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
+    return true
+  }
+
+  override init(frame frameRect: NSRect) {
+    super.init(frame: frameRect)
+    wantsLayer = true
+    setupHoverControls()
+  }
+
+  required init?(coder: NSCoder) {
+    fatalError("init(coder:) has not been implemented")
+  }
+
+  private static func makeSymbolResizeCursor(primary: String, secondary: String) -> NSCursor {
+    let size = NSSize(width: 18, height: 18)
+    let sym = NSImage(systemSymbolName: primary, accessibilityDescription: "Resize")
+      ?? NSImage(systemSymbolName: secondary, accessibilityDescription: "Resize")
+    guard let symbol = sym else {
+      return NSCursor.arrow
+    }
+    let cfg = NSImage.SymbolConfiguration(pointSize: 13, weight: .bold)
+    let configured = symbol.withSymbolConfiguration(cfg) ?? symbol
+
+    let img = NSImage(size: size)
+    img.lockFocus()
+    let rect = NSRect(x: 2, y: 2, width: 14, height: 14)
+    // Crisp white shadow outline + black glyph for high contrast on any surface
+    let shadow = NSShadow()
+    shadow.shadowColor = NSColor.white
+    shadow.shadowBlurRadius = 2.0
+    shadow.shadowOffset = .zero
+    shadow.set()
+    NSColor.black.set()
+    configured.draw(in: rect)
+    img.unlockFocus()
+    return NSCursor(image: img, hotSpot: NSPoint(x: size.width / 2, y: size.height / 2))
+  }
+
+  /// Genuine macOS diagonal resize cursor for each of the 4 corners (NEVER crosshair!).
+  /// corner: 0 = top-left, 1 = top-right, 2 = bottom-left, 3 = bottom-right.
+  private func resizeCursor(for corner: Int) -> NSCursor {
+    if #available(macOS 15.0, *) {
+      switch corner {
+      case 0:
+        return NSCursor.frameResize(position: .topLeft, directions: .all)
+      case 1:
+        return NSCursor.frameResize(position: .topRight, directions: .all)
+      case 2:
+        return NSCursor.frameResize(position: .bottomLeft, directions: .all)
+      default:
+        return NSCursor.frameResize(position: .bottomRight, directions: .all)
+      }
+    } else {
+      return (corner == 0 || corner == 3) ? Self.fallbackNWSECursor : Self.fallbackNESWCursor
+    }
+  }
+
+  private func setupHoverControls() {
+    topHoverBarLayer.colors = [
+      NSColor(calibratedWhite: 0.0, alpha: 0.56).cgColor,
+      NSColor(calibratedWhite: 0.0, alpha: 0.0).cgColor
+    ]
+    topHoverBarLayer.startPoint = CGPoint(x: 0.5, y: 1.0)
+    topHoverBarLayer.endPoint = CGPoint(x: 0.5, y: 0.0)
+    topHoverBarLayer.opacity = 0
+    topHoverBarLayer.cornerRadius = 12
+    topHoverBarLayer.maskedCorners = [.layerMinXMaxYCorner, .layerMaxXMaxYCorner]
+    topHoverBarLayer.zPosition = 900
+
+    bottomHoverBarLayer.colors = [
+      NSColor(calibratedWhite: 0.0, alpha: 0.52).cgColor,
+      NSColor(calibratedWhite: 0.0, alpha: 0.0).cgColor
+    ]
+    bottomHoverBarLayer.startPoint = CGPoint(x: 0.5, y: 0.0)
+    bottomHoverBarLayer.endPoint = CGPoint(x: 0.5, y: 1.0)
+    bottomHoverBarLayer.opacity = 0
+    bottomHoverBarLayer.cornerRadius = 12
+    bottomHoverBarLayer.maskedCorners = [.layerMinXMinYCorner, .layerMaxXMinYCorner]
+    bottomHoverBarLayer.zPosition = 900
+
+    layer?.addSublayer(topHoverBarLayer)
+    layer?.addSublayer(bottomHoverBarLayer)
+
+    focusButton.alphaValue = 0
+    focusButton.isHidden = true
+    hideButton.alphaValue = 0
+    hideButton.isHidden = true
+    targetBadgeView.alphaValue = 0
+    targetBadgeView.isHidden = true
+
+    addSubview(focusButton)
+    addSubview(hideButton)
+    addSubview(targetBadgeView)
+  }
+
+  override func updateTrackingAreas() {
+    super.updateTrackingAreas()
+    if let old = trackingArea { removeTrackingArea(old) }
+    let ta = NSTrackingArea(
+      rect: bounds,
+      options: [.mouseEnteredAndExited, .mouseMoved, .activeAlways, .inVisibleRect],
+      owner: self,
+      userInfo: nil
+    )
+    addTrackingArea(ta)
+    trackingArea = ta
+  }
+
+  func layoutHoverControls(leadRect: CGRect, badgeText: String) {
+    CATransaction.begin()
+    CATransaction.setDisableActions(true)
+    topHoverBarLayer.frame = CGRect(x: leadRect.minX, y: leadRect.maxY - 38, width: leadRect.width, height: 38)
+    bottomHoverBarLayer.frame = CGRect(x: leadRect.minX, y: leadRect.minY, width: leadRect.width, height: 34)
+    CATransaction.commit()
+
+    // Two 22x22 pt buttons at top-right of lead card (8pt inset so the outer top-right corner rim stays easy to resize!)
+    hideButton.frame = NSRect(x: leadRect.maxX - 30, y: leadRect.maxY - 30, width: 22, height: 22)
+    focusButton.frame = NSRect(x: leadRect.maxX - 56, y: leadRect.maxY - 30, width: 22, height: 22)
+
+    // Bottom-left frosted pill badge showing target ("Chrome · <title>" / "App · <title>")
+    let maxBadgeW = max(44.0, leadRect.width - 16.0)
+    targetBadgeView.setText(badgeText, maxWidth: maxBadgeW)
+    targetBadgeView.frame.origin = NSPoint(x: leadRect.minX + 8.0, y: leadRect.minY + 8.0)
+
+    // Keep hover views above all CALayer cards
+    focusButton.layer?.zPosition = 960
+    hideButton.layer?.zPosition = 960
+    targetBadgeView.layer?.zPosition = 950
+  }
+
+  private func setControlsVisible(_ visible: Bool) {
+    guard controlsVisible != visible else { return }
+    controlsVisible = visible
+
+    CATransaction.begin()
+    CATransaction.setAnimationDuration(0.16)
+    topHoverBarLayer.opacity = visible ? 1.0 : 0.0
+    bottomHoverBarLayer.opacity = visible ? 1.0 : 0.0
+    CATransaction.commit()
+
+    if visible {
+      focusButton.isHidden = false
+      hideButton.isHidden = false
+      targetBadgeView.isHidden = false
+    }
+
+    NSAnimationContext.runAnimationGroup({ ctx in
+      ctx.duration = 0.16
+      focusButton.animator().alphaValue = visible ? 1.0 : 0.0
+      hideButton.animator().alphaValue = visible ? 1.0 : 0.0
+      targetBadgeView.animator().alphaValue = visible ? 1.0 : 0.0
+    }, completionHandler: { [weak self] in
+      DispatchQueue.main.async {
+        guard let self = self, !self.controlsVisible else { return }
+        self.focusButton.isHidden = true
+        self.hideButton.isHidden = true
+        self.targetBadgeView.isHidden = true
+      }
+    })
+  }
+
+  @objc private func handleFocusButtonClicked() {
+    controller?.focusLeadCard()
+  }
+
+  @objc private func handleHideButtonClicked() {
+    let anchor = NSPoint(x: hideButton.frame.minX, y: hideButton.frame.minY)
+    controller?.showHideMenu(anchorPoint: anchor, inView: self)
+  }
+
+  private func isOverHoverButton(at pt: CGPoint) -> Bool {
+    guard controlsVisible else { return false }
+    return hideButton.frame.contains(pt) || focusButton.frame.contains(pt)
+  }
+
+  /// Four invisible 14x14 pt corner resize rects on the lead card (exact sky.node constant!)
+  private func cornerHit(at pt: CGPoint) -> Int? {
+    guard let leadRect = controller?.leadCardFrame else { return nil }
+    if isOverHoverButton(at: pt) { return nil }
+    let s: CGFloat = 14
+    let corners: [(Int, CGRect)] = [
+      (0, CGRect(x: leadRect.minX, y: leadRect.maxY - s, width: s, height: s)), // top-left
+      (1, CGRect(x: leadRect.maxX - s, y: leadRect.maxY - s, width: s, height: s)), // top-right
+      (2, CGRect(x: leadRect.minX, y: leadRect.minY, width: s, height: s)), // bottom-left
+      (3, CGRect(x: leadRect.maxX - s, y: leadRect.minY, width: s, height: s)), // bottom-right
+    ]
+    for (idx, r) in corners {
+      if r.contains(pt) {
+        return idx
+      }
+    }
+    return nil
+  }
+
+  override func mouseEntered(with event: NSEvent) {
+    setControlsVisible(true)
+  }
+
+  override func mouseExited(with event: NSEvent) {
+    if case .none = interaction {
+      setControlsVisible(false)
+      NSCursor.arrow.set()
+    }
+  }
+
+  override func mouseMoved(with event: NSEvent) {
+    let pt = convert(event.locationInWindow, from: nil)
+    if isOverHoverButton(at: pt) {
+      NSCursor.pointingHand.set()
+    } else if let corner = cornerHit(at: pt) {
+      resizeCursor(for: corner).set()
+    } else {
+      NSCursor.arrow.set()
+    }
+  }
+
+  override func mouseDown(with event: NSEvent) {
+    let pt = convert(event.locationInWindow, from: nil)
+    let screenPt = NSEvent.mouseLocation
+
+    // 1. Corner resize handle (14x14 pt)
+    if let corner = cornerHit(at: pt), let win = window, let ctrl = controller {
+      resizeCursor(for: corner).set()
+      interaction = .resize(corner: corner, startScreen: screenPt, startMaxSize: ctrl.maxDisplaySize, startFrame: win.frame)
+      return
+    }
+
+    // 2. Drag or Click card
+    if let win = window {
+      let hitCard = controller?.hitTestCard(at: pt)
+      interaction = .drag(startScreen: screenPt, startOrigin: win.frame.origin, hitCardId: hitCard, moved: false)
+    }
+  }
+
+  override func mouseDragged(with event: NSEvent) {
+    let screenPt = NSEvent.mouseLocation
+    switch interaction {
+    case .none:
+      return
+    case .resize(let corner, let startScreen, let startMaxSize, _):
+      resizeCursor(for: corner).set()
+      let dx = screenPt.x - startScreen.x
+      let dy = screenPt.y - startScreen.y
+      // Outward drag grows card; inward shrinks
+      let deltaX = (corner == 1 || corner == 3) ? dx : -dx
+      let deltaY = (corner == 0 || corner == 1) ? dy : -dy
+      let delta = abs(deltaX) > abs(deltaY) ? deltaX : deltaY
+      controller?.applyMaxDisplaySize(startMaxSize + delta, persist: false)
+    case .drag(let startScreen, let startOrigin, let hitCardId, let alreadyMoved):
+      let dx = screenPt.x - startScreen.x
+      let dy = screenPt.y - startScreen.y
+      // Exact sky.node 4.0 pt drag threshold!
+      let moved = alreadyMoved || hypot(dx, dy) > 4.0
+      interaction = .drag(startScreen: startScreen, startOrigin: startOrigin, hitCardId: hitCardId, moved: moved)
+      if moved, let win = window {
+        win.setFrameOrigin(NSPoint(x: startOrigin.x + dx, y: startOrigin.y + dy))
+      }
+    }
+  }
+
+  override func mouseUp(with event: NSEvent) {
+    defer {
+      interaction = .none
+      let pt = convert(event.locationInWindow, from: nil)
+      if isOverHoverButton(at: pt) {
+        NSCursor.pointingHand.set()
+      } else if let corner = cornerHit(at: pt) {
+        resizeCursor(for: corner).set()
+      } else {
+        NSCursor.arrow.set()
+      }
+    }
+    switch interaction {
+    case .none:
+      return
+    case .resize:
+      if let ctrl = controller {
+        ctrl.applyMaxDisplaySize(ctrl.maxDisplaySize, persist: true)
+      }
+    case .drag(_, _, let hitCardId, let moved):
+      if !moved, let cardId = hitCardId {
+        controller?.handleCardClick(presentationId: cardId)
+      }
+    }
+  }
+}
+
+@MainActor
+final class PIPStackController: NSObject {
+  private static let maxSizeKey = "1act.pipMaxDisplaySize"
+  private let maxStackCards = 5
+
+  private var panel: NSPanel?
+  private var contentView: PIPStackContentView?
+  private var cardsById: [String: PIPStackCard] = [:]
+  private var presentationOrder: [String] = [] // index 0 = lead/front card
+  private var captureByPresentationId: [String: WindowStreamCapture] = [:]
+
+  private var globalEscMonitor: Any?
+  private var localEscMonitor: Any?
+
+  // Default (200 pt) & clamp ([100, 400] pt)
+  private(set) var maxDisplaySize: CGFloat = 200.0
+  private(set) var hiddenByUser: Bool = false
+  private(set) var alwaysHide: Bool = false
+  private(set) var leadCardFrame: CGRect = .zero
+
+  var onFocusPresentation: ((String) -> Void)?
+  var onCancelByEsc: (() -> Void)?
+
+  var leadPresentationId: String? {
+    presentationOrder.first
+  }
+
+  override init() {
+    super.init()
+    let stored = UserDefaults.standard.double(forKey: Self.maxSizeKey)
+    if stored >= 100.0 && stored <= 400.0 {
+      maxDisplaySize = CGFloat(stored)
+    } else {
+      maxDisplaySize = 200.0
+    }
+  }
+
+  // MARK: Public API
+
+  func upsertPresentation(presentationId: String, mode: String, title: String, base64: String? = nil, pid: pid_t? = nil) {
+    // CRITICAL: Never re-open if user clicked Hide!
+    if alwaysHide { return }
+
+    let card: PIPStackCard
+    if let existing = cardsById[presentationId] {
+      card = existing
+      card.mode = mode
+      card.title = title
+      if card.completed {
+        card.completed = false
+        card.expireWorkItem?.cancel()
+        card.scrimLayer.opacity = 0
+        card.completionIconLayer.opacity = 0
+        card.checkmarkLayer.opacity = 0
+      }
+      promoteToLead(presentationId)
+    } else {
+      let icon = pid.flatMap { NSRunningApplication(processIdentifier: $0)?.icon }
+      card = PIPStackCard(presentationId: presentationId, mode: mode, title: title, pid: pid, appIcon: icon)
+      cardsById[presentationId] = card
+      presentationOrder.insert(presentationId, at: 0)
+      if presentationOrder.count > maxStackCards {
+        let evicted = presentationOrder.removeLast()
+        removeCardInternal(evicted)
+      }
+      ensurePanel()
+      contentView?.layer?.addSublayer(card.containerLayer)
+    }
+
+    if let b64 = base64,
+       let data = Data(base64Encoded: b64),
+       let src = CGImageSourceCreateWithData(data as CFData, nil),
+       let cgImage = CGImageSourceCreateImageAtIndex(src, 0, nil) {
+      card.updateImage(cgImage)
+    }
+
+    if mode == "app", let targetPid = pid {
+      startAppStreamIfNeeded(presentationId: presentationId, pid: targetPid)
+    }
+
+    layoutStack()
+    if !hiddenByUser {
+      showPanelIfNeeded()
+    }
+  }
+
+  func updateCursor(presentationId: String, nx: Double, ny: Double, click: Bool) {
+    guard !hiddenByUser && !alwaysHide else { return }
+    guard let card = cardsById[presentationId] else { return }
+    card.animateCursor(nx: nx, ny: ny, click: click)
+  }
+
+  func completePresentation(presentationId: String) {
+    guard let card = cardsById[presentationId] else { return }
+    stopAppStream(presentationId: presentationId)
+    card.showCompletionEffect { [weak self] in
+      DispatchQueue.main.async {
+        self?.removePresentation(presentationId: presentationId)
+      }
+    }
+  }
+
+  func removePresentation(presentationId: String) {
+    removeCardInternal(presentationId)
+    presentationOrder.removeAll { $0 == presentationId }
+    if presentationOrder.isEmpty {
+      hidePanelOnly()
+    } else {
+      layoutStack()
+    }
+  }
+
+  func showAll() {
+    hiddenByUser = false
+    alwaysHide = false
+    if !presentationOrder.isEmpty {
+      layoutStack()
+      showPanelIfNeeded()
+    }
+  }
+
+  func hideForCurrentSession() {
+    hiddenByUser = true
+    hidePanelOnly()
+  }
+
+  func hideAll() {
+    hiddenByUser = true
+    alwaysHide = true
+    hidePanelOnly()
+  }
+
+  func resetSessionVisibility() {
+    hiddenByUser = false
+  }
+
+  // MARK: Resize & Click Handling
+
+  func applyMaxDisplaySize(_ rawSize: CGFloat, persist: Bool) {
+    // Clamp: [100, 400] pt
+    maxDisplaySize = max(100.0, min(400.0, rawSize.rounded()))
+    if persist {
+      UserDefaults.standard.set(Double(maxDisplaySize), forKey: Self.maxSizeKey)
+    }
+    layoutStack()
+  }
+
+  /// Toggle between default 200 pt and enlarged 400 pt (used when clicking a headless IAB card with no OS window).
+  func toggleDisplaySize() {
+    let next: CGFloat = maxDisplaySize < 300.0 ? 400.0 : 200.0
+    applyMaxDisplaySize(next, persist: false)
+  }
+
+  func hitTestCard(at pt: CGPoint) -> String? {
+    for id in presentationOrder {
+      if let card = cardsById[id], card.containerLayer.frame.contains(pt) {
+        return id
+      }
+    }
+    return nil
+  }
+
+  func handleCardFocus(presentationId: String) {
+    onFocusPresentation?(presentationId)
+  }
+
+  func focusLeadCard() {
+    if let leadId = leadPresentationId {
+      handleCardFocus(presentationId: leadId)
+    }
+  }
+
+  func handleCardClick(presentationId: String) {
+    guard let idx = presentationOrder.firstIndex(of: presentationId) else { return }
+    if idx > 0 {
+      // Background card click -> promote to front (exact sky.node behavior!)
+      promoteToLead(presentationId)
+      layoutStack()
+    } else {
+      // Front/lead card click -> focus underlying Chrome tab / IAB / macOS app WITHOUT pausing AI!
+      handleCardFocus(presentationId: presentationId)
+    }
+  }
+
+  func showHideMenu(anchorPoint: CGPoint, inView view: NSView) {
+    let menu = NSMenu(title: "Hide")
+    let hideSession = NSMenuItem(title: "Hide for this session", action: #selector(menuHideSession), keyEquivalent: "")
+    hideSession.target = self
+    menu.addItem(hideSession)
+
+    let hideAllItem = NSMenuItem(title: "Hide for all sessions", action: #selector(menuHideAll), keyEquivalent: "")
+    hideAllItem.target = self
+    menu.addItem(hideAllItem)
+
+    menu.popUp(positioning: nil, at: anchorPoint, in: view)
+  }
+
+  @objc private func menuHideSession() {
+    hideForCurrentSession()
+  }
+
+  @objc private func menuHideAll() {
+    hideAll()
+  }
+
+  // MARK: Internals
+
+  private func promoteToLead(_ id: String) {
+    presentationOrder.removeAll { $0 == id }
+    presentationOrder.insert(id, at: 0)
+  }
+
+  private func startAppStreamIfNeeded(presentationId: String, pid: pid_t) {
+    if captureByPresentationId[presentationId] != nil { return }
+    let cap = WindowStreamCapture()
+    captureByPresentationId[presentationId] = cap
+    cap.startStreaming(pid: pid) { [weak self] cgImage, _ in
+      DispatchQueue.main.async {
+        guard let self = self, let card = self.cardsById[presentationId], !card.completed else { return }
+        card.updateImage(cgImage)
+      }
+    }
+  }
+
+  private func stopAppStream(presentationId: String) {
+    if let cap = captureByPresentationId.removeValue(forKey: presentationId) {
+      cap.stopStreaming()
+    }
+  }
+
+  private func removeCardInternal(_ id: String) {
+    stopAppStream(presentationId: id)
+    if let card = cardsById.removeValue(forKey: id) {
+      card.expireWorkItem?.cancel()
+      card.containerLayer.removeFromSuperlayer()
+    }
+  }
+
+  private func ensurePanel() {
+    if panel != nil { return }
+    // styleMask: nonactivatingPanel + borderless
+    let p = NSPanel(
+      contentRect: NSRect(x: 0, y: 0, width: 228, height: 158),
+      styleMask: [.nonactivatingPanel, .borderless],
+      backing: .buffered,
+      defer: false
+    )
+    p.level = .floating
+    p.isFloatingPanel = true
+    p.hidesOnDeactivate = false
+    p.becomesKeyOnlyIfNeeded = true
+    p.isOpaque = false
+    p.backgroundColor = .clear
+    p.hasShadow = false
+    p.acceptsMouseMovedEvents = true
+    p.collectionBehavior = [.transient, .fullScreenAuxiliary, .canJoinAllSpaces]
+
+    let cv = PIPStackContentView(frame: NSRect(x: 0, y: 0, width: 228, height: 158))
+    cv.controller = self
+    p.contentView = cv
+    self.panel = p
+    self.contentView = cv
+    positionBottomRight()
+  }
+
+  private func layoutStack() {
+    ensurePanel()
+    guard let p = panel, let cv = contentView, !presentationOrder.isEmpty else { return }
+
+    let leadCard = cardsById[presentationOrder[0]]!
+    let aspect = leadCard.aspectRatio
+    let leadW: CGFloat = aspect >= 1.0 ? maxDisplaySize : (maxDisplaySize * aspect).rounded()
+    let leadH: CGFloat = aspect >= 1.0 ? (maxDisplaySize / aspect).rounded() : maxDisplaySize
+
+    let extraCards = max(0, presentationOrder.count - 1)
+    let stackOffsetY: CGFloat = 10.0
+    let pad: CGFloat = 14.0
+    let totalW = leadW + pad * 2
+    let totalH = leadH + CGFloat(extraCards) * stackOffsetY + pad * 2
+
+    // Keep bottom-right anchor stable when resizing
+    let oldFrame = p.frame
+    let newOrigin = NSPoint(
+      x: oldFrame.maxX - totalW,
+      y: oldFrame.minY
+    )
+    p.setFrame(NSRect(origin: newOrigin, size: NSSize(width: totalW, height: totalH)), display: true)
+    cv.frame = NSRect(origin: .zero, size: NSSize(width: totalW, height: totalH))
+
+    let leadRect = CGRect(x: pad, y: pad, width: leadW, height: leadH)
+    self.leadCardFrame = leadRect
+
+    CATransaction.begin()
+    CATransaction.setAnimationDuration(0.18)
+    for (idx, id) in presentationOrder.enumerated() {
+      guard let card = cardsById[id] else { continue }
+      let scale = pow(0.94, CGFloat(idx))
+      let w = leadW * scale
+      let h = leadH * scale
+      let x = pad + (leadW - w) / 2.0
+      let y = pad + CGFloat(idx) * stackOffsetY + (leadH - h)
+      card.containerLayer.zPosition = CGFloat(100 - idx)
+      card.containerLayer.frame = CGRect(x: x, y: y, width: w, height: h)
+      card.containerLayer.opacity = idx == 0 ? 1.0 : max(0.55, 1.0 - Float(idx) * 0.14)
+      card.layoutSublayers(size: CGSize(width: w, height: h))
+    }
+    CATransaction.commit()
+
+    cv.layoutHoverControls(leadRect: leadRect, badgeText: leadCard.badgeText)
+  }
+
+  private func positionBottomRight() {
+    guard let screen = NSScreen.main ?? NSScreen.screens.first, let p = panel else { return }
+    let vis = screen.visibleFrame
+    let margin: CGFloat = 18
+    p.setFrameOrigin(NSPoint(x: vis.maxX - p.frame.width - margin, y: vis.minY + margin))
+  }
+
+  private func showPanelIfNeeded() {
+    ensurePanel()
+    if panel?.isVisible != true {
+      positionBottomRight()
+      panel?.orderFrontRegardless()
+    }
+    installEscMonitors()
+  }
+
+  private func hidePanelOnly() {
+    removeEscMonitors()
+    panel?.orderOut(nil)
+  }
+
+  private func installEscMonitors() {
+    if globalEscMonitor == nil {
+      globalEscMonitor = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] ev in
+        if ev.keyCode == 53 {
+          DispatchQueue.main.async { self?.onCancelByEsc?() }
+        }
+      }
+    }
+    if localEscMonitor == nil {
+      localEscMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] ev in
+        if ev.keyCode == 53 {
+          DispatchQueue.main.async { self?.onCancelByEsc?() }
+          return nil
+        }
+        return ev
+      }
+    }
+  }
+
+  private func removeEscMonitors() {
+    if let m = globalEscMonitor { NSEvent.removeMonitor(m); globalEscMonitor = nil }
+    if let m = localEscMonitor { NSEvent.removeMonitor(m); localEscMonitor = nil }
+  }
+}
