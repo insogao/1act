@@ -429,3 +429,22 @@ AX 降噪（对应第二轮“1Act 字符量约为 Codex 两倍”）：
 3. 修复：恢复完成后，对恢复前的前台应用（不是目标、也不是 1Act）的窗口自下而上执行 AXRaise。复测：`frontlog2` 记录 Chrome 在最上层约 0.54 秒（Dock 弹出动画期间），随后回到 T3 Code；前台应用全程未变；截图正常（906.5 KB 整窗 PNG）。AX 输出首行附注 `(restored a minimized window from the Dock in the background; …)`；若目标成为前台应用，附注改为要求报告前台侵入。
 
 边界：这是对用户正在使用的前台应用窗口执行 AXRaise，不激活目标应用；Dock 动画期间约半秒的可见闪现与 Codex 的表现一致，但不是零干扰。多显示器、全屏 Space、前台应用无 AX 窗口时未验证。
+
+## 1Act 第三轮复测（测试新标签页，2026-11-29）
+
+运行时：1Act CLI；当前工作树 `ee4252a`。用户要求先从 Chrome 工具栏新建标签页，随后只在新标签页里测试，测完关闭测试标签。此前窗口清单显示 Chrome 有 Gemini 与测试候选窗口；本轮首次 1Act AX 实际返回 Gemini 窗口且未标记 minimized。1Act 只点击该窗口的 New tab 工具栏按钮，没有操作页面内容，再把新标签导航到 `chrome://extensions`。本轮没有证据证明是 1Act 恢复了窗口；frontlog 全程没有 Google Chrome 记录。
+
+在新标签页中，AX 确认 Developer mode 开启；Load unpacked 后 AX 仅返回带 `(modal: only this is shown…)` 的文件选择器，Cmd+Shift+G 后仅返回 `GoToWindow`。输入 `/tmp` 后 `Where: tmp`；使用最新 AX 解析出的 `CancelButton` 序号 62 关闭选择器。测试标签最后通过其 selected tab 子项的 Close 按钮（新鲜 AX 序号 126）关闭。未点 Select，未更改扩展。
+
+`turn-ended` 返回 completed，但前台日志没有独立展示预览绿勾或消失事件，绿勾/停留时间未验证。扩展重连实验严格等待 40 秒后执行 `createBrowserTab`，0.29 秒内直接失败，原文 `Cannot communicate with the 1Act Chrome Extension (ws://127.0.0.1:18923)`；未创建 tab，无 tab.close 可调用。之后再次 `turn-ended`。
+
+截图、完整 AX 输出与命令返回记录见 `test-results/cua-compare/round3-final/`。文件选择器截图为 PNG 2623×801、297609 bytes，包含底部 Cancel/Select；Go To 截图 825×619、67001 bytes。其余步骤图片尺寸及文件大小列于 `summary.md`。结论置信度高：1Act 能在这次打开的新标签中执行扩展页/模态文件选择器流程并取消；扩展在 stop 后等待 40 秒仍未连接，重连路径此次失败。置信度高：日志无 Chrome；但日志不能说明未被记录的短于采样间隔事件。预览绿勾/时长未验证。
+
+## Browser Use：扩展重连与 X 媒体下载（2026-11-29 夜间）
+
+- 扩展重连：Codex 第三轮测得“stop 后等 40 秒再 createBrowserTab，0.29 秒即报扩展未连接”。原因是 `assertChromeExtensionConnected()` 在 bridge 的等待逻辑之前就同步抛错；`getTab({url})` 也在未连接时静默跳过 Chrome。两处都改为等待已安装扩展重连（≤35 秒）。复测：stop、等 40 秒后 `createBrowserTab("chrome","https://example.com")` 约 4 秒成功；点击链接后页面跳到 IANA（需等待导航完成，见下）。
+- 已知问题：点击后立即 `getAXState()` 可能仍是导航前页面，需要等待导航完成后再读；尚未改。
+- 新增 `tab.evaluate(expression)`：经 CDP `Runtime.evaluate` 在页面中执行 JS（AX 树不含链接 URL，收集帖子链接需要它）。
+- X 媒体技能（`extension/x-media.js`、`extension/x-media-content.js`、`cua.x.resolveMedia/downloadMedia`）：思路沿用商店中 X 视频下载类扩展——在帖子操作栏加下载按钮，通过公开嵌入数据接口 `cdn.syndication.twimg.com/tweet-result`（token 公式取自 MIT 许可的 vercel/react-tweet）取媒体，选最高码率 mp4 / 原图，交给 `chrome.downloads` 保存到 `Downloads/1Act/X/`。扩展新增 `downloads` 权限和 x.com 内容脚本。
+- 实测（用户已登录的 Chrome，后台标签打开 `x.com/NASA/media`）：内容脚本给页面上 5 条含视频的帖子都加了按钮；`cua.x.downloadMedia` 下载 `NASA_2125641758432284978.mp4`（10.4 Mbps 变体，2,272,074 字节，Chrome 报告 complete）；在页面上由 1Act 后台点击“Download media (1Act)”按钮，按钮变为 ✓ 并提示已保存。窗口层级记录中 Chrome 始终未到最上层。
+- 未验证：文件内容本身（读取 `~/Downloads` 被 macOS 隐私保护拦截，未替用户批准系统提示）；图片/GIF/多媒体帖子；受保护或已删除帖子的报错；TikTok。

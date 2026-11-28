@@ -1270,7 +1270,10 @@ export class BrowserRuntime {
       if (matches.length === 1) return matches[0];
       if (matches.length > 1) throw new Error(`Ambiguous URL "${targetUrl}": matched ${matches.length} tabs.`);
 
-      // Also check unclaimed real Chrome tabs if extension is connected
+      // Also check unclaimed real Chrome tabs (wait for an installed extension to reconnect)
+      if ((!normBrowser || normBrowser === "chrome") && !this.extensionBridge.isConnected) {
+        await this.assertChromeExtensionConnected().catch(() => {});
+      }
       if ((!normBrowser || normBrowser === "chrome") && this.extensionBridge.isConnected) {
         const extTabs = await this.extensionBridge.call("listTabs").catch(() => []);
         const extMatches = extTabs.filter((t) => t.url === targetUrl);

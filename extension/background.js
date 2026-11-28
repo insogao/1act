@@ -11,6 +11,8 @@
  * - Debugger detach interruption detection (canceled_by_user)
  * - Safe idle hot-reload (`reload_extension`) & fast 500ms initial reconnect
  */
+import { resolveXMedia, downloadXMedia } from "./x-media.js";
+
 
 const BRIDGE_URL = "ws://127.0.0.1:18923";
 const GROUP_COLORS = ["grey", "blue", "red", "yellow", "green", "pink", "purple", "cyan", "orange"];
@@ -402,6 +404,16 @@ async function handleRpc(method, params = {}) {
       return { ok: true, closedTabIds };
     }
 
+    case "xMediaResolve":
+      return resolveXMedia(params.url);
+
+    case "xMediaDownload":
+      return downloadXMedia(params.url, {
+        subdir: params.subdir || "1Act/X",
+        kinds: Array.isArray(params.kinds) ? params.kinds : null,
+        wait: params.wait !== false,
+      });
+
     case "cdp": {
       const tabId = Number(params.providerTabId);
       return cdpSend(tabId, params.cdpMethod, params.cdpParams || {});
@@ -446,7 +458,13 @@ async function handleRpc(method, params = {}) {
 }
 
 // --- Chrome Event Listeners ---
-chrome.runtime.onMessage.addListener((msg) => {
+chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+  if (msg?.type === "ONEACT_X_MEDIA_DOWNLOAD") {
+    downloadXMedia(msg.url)
+      .then((result) => sendResponse({ ok: true, result }))
+      .catch((err) => sendResponse({ ok: false, error: err instanceof Error ? err.message : String(err) }));
+    return true; // async response
+  }
   if (msg.type === "AGENT_CURSOR_ARRIVED") {
     const w = cursorWaiters.get(msg.moveSequence);
     if (w) {

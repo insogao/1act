@@ -149,6 +149,22 @@ export function createCuaApi({
       get playwright() {
         return managedTab.page;
       },
+      /** Evaluates a JS expression in the page (awaits promises) and returns its JSON value. */
+      async evaluate(expression) {
+        if (typeof managedTab.cdp === "function") {
+          const res = await managedTab.cdp("Runtime.evaluate", {
+            expression: String(expression),
+            awaitPromise: true,
+            returnByValue: true,
+          });
+          if (res?.exceptionDetails) {
+            throw new Error(`Page evaluation failed: ${res.exceptionDetails.exception?.description || res.exceptionDetails.text}`);
+          }
+          return res?.result?.value;
+        }
+        if (managedTab.page) return managedTab.page.evaluate(String(expression));
+        throw new Error("evaluate is not supported for this tab.");
+      },
       async getAXState(options) {
         const fullText = await managedTab.captureAXTree();
         const formatted = diffTracker.format(diffKey, fullText, {
@@ -360,6 +376,33 @@ export function createCuaApi({
       });
       maybeEmitText(formatted);
       return tab;
+    };
+
+    /**
+     * X (Twitter) media skill, executed inside the user's Chrome by the 1Act extension.
+     * resolveMedia(url) -> { id, user, text, items: [{ kind, url, filename, bitrate? }] }
+     * downloadMedia(url, { kinds?: ["video","animated_gif","photo"], subdir? }) ->
+     *   { id, user, files: [{ kind, filename, state, path }] } saved under Downloads/<subdir>.
+     */
+    cua.x = {
+      async resolveMedia(postUrl) {
+        await browserRuntime.assertChromeExtensionConnected();
+        return browserRuntime.extensionBridge.call("xMediaResolve", { url: String(postUrl) }, { timeoutMs: 30_000 });
+      },
+      async downloadMedia(postUrl, options = {}) {
+        await browserRuntime.assertChromeExtensionConnected();
+        const result = await browserRuntime.extensionBridge.call(
+          "xMediaDownload",
+          { url: String(postUrl), kinds: options.kinds, subdir: options.subdir },
+          { timeoutMs: 180_000 }
+        );
+        const done = result.files.filter((f) => f.state === "complete");
+        maybeEmitText(
+          `X post ${result.id} (@${result.user}): ${done.length}/${result.files.length} file(s) saved\n` +
+            result.files.map((f) => `  ${f.state}: ${f.path || f.filename}${f.error ? ` (${f.error})` : ""}`).join("\n")
+        );
+        return result;
+      },
     };
 
     cua.getTab = async (reference, options = {}) => {

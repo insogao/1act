@@ -71,3 +71,14 @@ node ./bin/1act.mjs turn-ended
 Completed work retains its last preview, shows the app icon and green check, then expires after approximately 30 seconds. Cancelled work hides immediately. Use `--close-unmarked` only when explicitly cleaning temporary tabs; mark deliverables before cleanup. `reset` clears JS bindings while keeping tabs. `ext-reload` reloads an idle extension.
 
 For API details, use first-call runtime documentation and README. For implementation evidence, failures, and unresolved limitations, read `docs/investigations/2026-11-29-computer-browser-use.md`. Do not claim complete Codex parity, exact window glow, or per-chat isolation without corresponding evidence.
+
+## Skill: X (Twitter) media download
+
+For a post the user asks about, use the extension-backed skill instead of scraping the page:
+
+```javascript
+await cua.x.resolveMedia("https://x.com/NASA/status/2125641758432284978"); // inspect items first if unsure
+await cua.x.downloadMedia("https://x.com/NASA/status/2125641758432284978"); // best mp4 / original photos -> Downloads/1Act/X
+```
+
+On x.com the extension also adds a "Download media (1Act)" button to posts with video, GIFs or photos. One post per user request; no bulk crawling. Protected, removed or restricted posts fail with a clear error; report it instead of trying other sources. To collect post links from a page, use `tab.evaluate(...)` (the AX tree does not include link URLs).

@@ -72,7 +72,15 @@ tab.back(): Promise<void>;
 tab.forward(): Promise<void>;
 tab.reload(): Promise<void>;
 tab.close(): Promise<void>;
+tab.evaluate(expression: string): Promise<any>; // runs JS in the page (awaits promises), returns JSON value
 // Escape hatch for advanced DOM locators: tab.playwright (Playwright Page)
+\`\`\`
+
+### Skills: X (Twitter) media
+Runs inside the user's real Chrome through the 1Act extension; one user-requested post at a time, public posts only.
+\`\`\`typescript
+await cua.x.resolveMedia("https://x.com/<user>/status/<id>"); // { id, user, text, items: [{ kind: "video"|"animated_gif"|"photo", url, filename, bitrate? }] }
+await cua.x.downloadMedia(postUrl, { kinds?: ["video"], subdir?: "1Act/X" }); // saves via Chrome Downloads -> { files: [{ state, path }] }
 \`\`\`
 
 ### Discovery & Output
