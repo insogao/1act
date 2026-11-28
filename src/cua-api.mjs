@@ -77,10 +77,10 @@ export function createCuaApi({
         return formatted;
       },
       async getScreenshot(options) {
-        const { screenshotBytes } = await fetchState({ disableDiffing: false }, true);
+        const { screenshotBytes, raw } = await fetchState({ disableDiffing: false }, true);
         if (!screenshotBytes) {
           throw new Error(
-            `Screenshot unavailable for ${bundleId}. Check macOS Screen Recording permission.`
+            `Screenshot unavailable for ${bundleId}: ${raw?.screenshotError || "capture failed. Verify screen capture in 1Act setup."}`
           );
         }
         await maybeEmitImage(screenshotBytes, options);

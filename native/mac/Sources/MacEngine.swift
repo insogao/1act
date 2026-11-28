@@ -351,6 +351,7 @@ final class MacComputerUseEngine: @unchecked Sendable {
 
     var windows = orderedWindows(axApp)
     var modalFrameForCapture: CGRect?
+    var noWindowReason: String?
     // Keep the selected background window consistent across AX, input and capture.
     if let selected = targetWindows[bundleId],
        let i = windows.firstIndex(where: { CFEqual($0, selected) }),
@@ -362,7 +363,17 @@ final class MacComputerUseEngine: @unchecked Sendable {
     ensurePipForApp(app)
 
     if windows.isEmpty {
-      lines.append("  (no visible windows — app may be minimized or have no open window)")
+      let minimized = axElements(axApp, kAXWindowsAttribute).filter { axBool($0, kAXMinimizedAttribute) == true }
+      if minimized.isEmpty {
+        lines.append("  (no open window)")
+        noWindowReason = "\(displayName) has no open window."
+      } else {
+        for win in minimized {
+          lines.append("  (minimized) \"\(escapeText(axString(win, kAXTitleAttribute) ?? "(untitled)"))\"")
+        }
+        lines.append("  (all windows are minimized; 1Act does not restore them because that would bring the window to the front. Ask the user to restore one, then read the state again.)")
+        noWindowReason = "all \(minimized.count) window(s) of \(displayName) are minimized; ask the user to restore one (1Act does not restore windows)."
+      }
     } else {
       if let firstFrame = axFrame(windows[0]) {
         appWindowFrameCache[bundleId] = firstFrame
@@ -456,7 +467,7 @@ final class MacComputerUseEngine: @unchecked Sendable {
           result["screenshotScope"] = "modal"
         }
       } else {
-        result["screenshotError"] = "Could not capture the selected window. Verify screen capture in 1Act setup."
+        result["screenshotError"] = noWindowReason ?? "Could not capture the selected window. Verify screen capture in 1Act setup."
       }
     }
 
