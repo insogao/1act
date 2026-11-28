@@ -397,6 +397,7 @@ final class PermissionWindowController: NSObject, NSWindowDelegate {
   private var chromeCard: PermissionCardView?
 
   private var pollTimer: Timer?
+  let settingsGuide = SystemSettingsGuide()
   private var bridgeUrl: String = "http://127.0.0.1:18923"
   private var extensionDir: String = Bundle.main.resourceURL?.appendingPathComponent("extension").path ?? ""
   private var socketPath: String = ""
@@ -709,6 +710,17 @@ final class PermissionWindowController: NSObject, NSWindowDelegate {
 
   func windowWillClose(_ notification: Notification) {
     stopPolling()
+    settingsGuide.dismiss()
+  }
+
+  /// Explicit preview of the System Settings guide (used by `--preview-settings-guide`).
+  /// Runs even when the permission is already granted so the visuals can be reviewed.
+  func previewSettingsGuide(pane: SystemSettingsGuide.Pane) {
+    showWindow()
+    let card = (pane == .accessibility) ? accessibilityCard : screenCard
+    DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
+      self?.settingsGuide.present(pane: pane, from: card, preview: true)
+    }
   }
 
   func windowDidDeminiaturize(_ notification: Notification) {
@@ -725,6 +737,9 @@ final class PermissionWindowController: NSObject, NSWindowDelegate {
     if screenGranted && !screenCaptureValidated && screenValidationError == nil && screenValidationTask == nil && hasVisibleWindow {
       validateScreenCapture()
     }
+
+    if axGranted { settingsGuide.permissionGranted(.accessibility) }
+    if screenGranted { settingsGuide.permissionGranted(.screenRecording) }
 
     // Card 1: Accessibility
     if axGranted {
@@ -913,12 +928,11 @@ final class PermissionWindowController: NSObject, NSWindowDelegate {
     axExplicitlyFailed = false
     axInProgress = true
 
-    let options = ["AXTrustedCheckOptionPrompt": true] as CFDictionary
+    // Register 1Act in the Accessibility list (no-op prompt if already trusted), then open the
+    // pane with the guided transition and the draggable 1Act accessory.
+    let options = ["AXTrustedCheckOptionPrompt": false] as CFDictionary
     _ = AXIsProcessTrustedWithOptions(options)
-
-    if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
-      NSWorkspace.shared.open(url)
-    }
+    settingsGuide.present(pane: .accessibility, from: accessibilityCard)
 
     refreshAllStates(forceShowFailures: false, triggerBridgeProbe: false)
   }
@@ -943,9 +957,7 @@ final class PermissionWindowController: NSObject, NSWindowDelegate {
     // Only jump to System Settings on retry (after the native prompt was already attempted)
     if alreadyAttempted {
       screenOpenedSystemSettings = true
-      if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") {
-        NSWorkspace.shared.open(url)
-      }
+      settingsGuide.present(pane: .screenRecording, from: screenCard)
     }
 
     refreshAllStates(forceShowFailures: false, triggerBridgeProbe: false)
@@ -968,12 +980,19 @@ final class PermissionWindowController: NSObject, NSWindowDelegate {
   }
 
   private func handleCopyAIPromptAndSkip() {
+    let cli = (NSHomeDirectory() as NSString).appendingPathComponent(".1act/bin/1act")
     let prompt = """
-    请使用已授权的 1Act Computer Use 能力（CLI 为 1act）在后台帮我安装 1Act Chrome 浏览器扩展。不要切换到前台操作，无法完成时请报告失败：
-    1. 打开 Google Chrome 并前往 chrome://extensions
-    2. 确认右上角「开发者模式（Developer mode）」已开启
-    3. 点击「加载未打包的扩展程序（Load unpacked）」，选择目录：\(extensionDir)
-    4. 安装完成后运行 `1act doctor` 确认 Chrome Extension 显示 CONNECTED。
+    请使用已授权的 1Act Computer Use 能力，在后台帮我安装 1Act Chrome 浏览器扩展。
+    1Act 命令：\(cli)（下文记作 1act；用 `1act js '<代码>'` 执行，首次调用会打印 API 说明）。
+    规则：只用 1Act 操作，不要使用你自带的 Computer Use 或浏览器工具；不要用 open 命令打开网址（Chrome 会跳到前台）；不要激活 Chrome。做不到就停下，告诉我卡在哪一步。
+
+    0. 运行 `1act doctor`。如果 Chrome Extension 显示 CONNECTED，说明已经装好，直接结束。如果 Chrome 没有运行，请我手动打开 Chrome 后再继续。
+    1. 用 `let c = await cua.getApp("Google Chrome")` 读取界面结构，在我当前使用的 Chrome 窗口里点击地址栏（Address and search bar / 地址和搜索栏），粘贴 chrome://extensions 并按 Return。
+    2. 如果「开发者模式（Developer mode）」开关没有打开，点击打开它。
+    3. 点击「加载未打包的扩展程序（Load unpacked）」。在弹出的文件选择框里按 super+shift+g，粘贴下面的目录，按 Return，再点击「选择（Select）」：
+       \(extensionDir)
+    4. 如果列表里已经有另一个「1Act Browser Bridge」，不要删除它，报告给我。
+    5. 再次运行 `1act doctor`，确认 Chrome Extension 显示 CONNECTED，最后运行 `1act turn-ended`。
     """
 
     let pb = NSPasteboard.general

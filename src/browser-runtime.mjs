@@ -20,8 +20,11 @@ function safeRealpath(p) {
  * (Preferences + Secure Preferences + Local State) to detect whether the unpacked
  * 1Act extension directory is installed and enabled.
  */
+/** Directories 1Act may legitimately be loaded from: the dev checkout and the installed app bundle. */
+export const INSTALLED_EXTENSION_DIR = path.join(os.homedir(), ".1act", "1Act.app", "Contents", "Resources", "extension");
+
 export function inspectChromeExtensionProfiles(targetExtDir = EXTENSION_DIR) {
-  const expectedPath = safeRealpath(targetExtDir);
+  const expectedPaths = new Set([safeRealpath(targetExtDir), safeRealpath(INSTALLED_EXTENSION_DIR)]);
   const chromeBase = path.join(os.homedir(), "Library", "Application Support", "Google", "Chrome");
   const result = {
     extensionPath: targetExtDir,
@@ -77,7 +80,7 @@ export function inspectChromeExtensionProfiles(targetExtDir = EXTENSION_DIR) {
     for (const [extId, meta] of mergedSettings.entries()) {
       if (!meta.path || typeof meta.path !== "string") continue;
       const extPath = safeRealpath(meta.path);
-      if (extPath === expectedPath) {
+      if (expectedPaths.has(extPath)) {
         const disableReasons = Array.isArray(meta.disable_reasons) ? meta.disable_reasons : [];
         const enabled = meta.state !== 0 && disableReasons.length === 0;
         result.matches.push({
@@ -994,6 +997,8 @@ export class BrowserRuntime {
     this.tabs = new Map(); // tabId -> PlaywrightManagedTab | ChromeExtensionTab
     this.nextTabSeq = 1;
     this.extensionBridge = new ChromeExtensionBridge(extensionBridgeOptions);
+    this.extensionBridge.expectsReconnect = () =>
+      inspectChromeExtensionProfiles(this.extensionBridge.extensionDir).enabled;
     this.extensionBridge.start();
 
     this.extensionBridge.onEvent((event, data) => {

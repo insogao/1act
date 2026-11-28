@@ -402,13 +402,13 @@ export class MacComputerUseClient {
 
   async pipRemove(presentationId) {
     if (!this.hudEnabled || !presentationId) return;
-    if (!this.isConnected) return;
+    if (!(await this._connectIfRunning())) return;
     await this.request("pip_remove", { presentationId }, { timeoutMs: 2000 }).catch(() => {});
   }
 
   async pipComplete(presentationId) {
     if (!this.hudEnabled || !presentationId) return;
-    if (!this.isConnected) return;
+    if (!(await this._connectIfRunning())) return;
     await this.request("pip_complete", { presentationId }, { timeoutMs: 2000 }).catch(() => {});
   }
 
@@ -438,8 +438,29 @@ export class MacComputerUseClient {
     await this.request("pip_toggle_size", {}, { timeoutMs: 2000 }).catch(() => {});
   }
 
+  /// Connect to an already-running native service without launching one. Lifecycle signals
+  /// (turn end, completion) must reach a running service even right after a daemon restart, but
+  /// must not start 1Act just to clean up previews that cannot exist.
+  async _connectIfRunning() {
+    if (this.isConnected) return true;
+    if (this.useStdio) return false;
+    if (!fs.existsSync(this.socketPath)) return false;
+    try {
+      const probe = await tryConnectSocket(this.socketPath, 500);
+      probe.destroy();
+    } catch {
+      return false;
+    }
+    try {
+      await this.ensureConnected();
+      return this.isConnected;
+    } catch {
+      return false;
+    }
+  }
+
   async turnEnded({ status = "completed" } = {}) {
-    if (!this.isConnected) return;
+    if (!(await this._connectIfRunning())) return;
     await this.request("turn_ended", { status }, { timeoutMs: 3000 }).catch(() => {});
   }
 

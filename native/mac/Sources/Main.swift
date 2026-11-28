@@ -9,6 +9,8 @@ struct LaunchConfig {
   var noHud: Bool = false
   var bridgeUrl: String? = nil
   var extensionDir: String? = nil
+  /// Explicit visual preview of the System Settings permission guide (`accessibility` | `screenRecording`).
+  var previewSettingsGuide: String? = nil
 
   static func defaultSocketPath() -> String {
     if let runtimeDir = ProcessInfo.processInfo.environment["ONEACT_RUNTIME_DIR"], !runtimeDir.isEmpty {
@@ -54,6 +56,11 @@ struct LaunchConfig {
       case "--extension-dir":
         if i + 1 < rawArgs.count {
           config.extensionDir = rawArgs[i + 1]
+          i += 1
+        }
+      case "--preview-settings-guide":
+        if i + 1 < rawArgs.count {
+          config.previewSettingsGuide = rawArgs[i + 1]
           i += 1
         }
       default:
@@ -247,6 +254,15 @@ final class OneActAppDelegate: NSObject, NSApplicationDelegate {
       self.broadcastEvent("user_cancelled", data: ["reason": "esc"])
     }
 
+    permissionWizard.settingsGuide.onEvent = { [weak self] name, data in
+      if ProcessInfo.processInfo.environment["ONEACT_GUIDE_LOG"] != nil,
+         let json = try? JSONSerialization.data(withJSONObject: data),
+         let text = String(data: json, encoding: .utf8) {
+        fputs("[settings-guide] \(name) \(text)\n", stderr)
+      }
+      self?.broadcastEvent(name, data: data)
+    }
+
     pipStack.onFocusPresentation = { [weak self] presentationId in
       guard let self = self else { return }
       if presentationId.hasPrefix("app:") {
@@ -269,7 +285,10 @@ final class OneActAppDelegate: NSObject, NSApplicationDelegate {
       startSocketServer()
     }
 
-    if config.showSetupOnLaunch {
+    if let raw = config.previewSettingsGuide, let pane = SystemSettingsGuide.Pane(rawValue: raw) {
+      openPermissionWizard()
+      permissionWizard.previewSettingsGuide(pane: pane)
+    } else if config.showSetupOnLaunch {
       openPermissionWizard()
     }
   }

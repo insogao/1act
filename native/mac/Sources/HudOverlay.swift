@@ -204,7 +204,7 @@ final class PIPStackCard {
     cursorGlowLayer.opacity = 0
     CATransaction.commit()
 
-    // Completion effect: 0.17 scrim fade (0.35s) -> icon (1.0s) -> white checkmark -> 30s auto-expire
+    // Completion effect: 0.17 scrim fade (0.35s) -> icon (1.0s) -> white checkmark -> short auto-expire
     let scrimAnim = CABasicAnimation(keyPath: "opacity")
     scrimAnim.fromValue = 0.0
     scrimAnim.toValue = 0.17
@@ -235,7 +235,7 @@ final class PIPStackCard {
       onExpire()
     }
     expireWorkItem = expire
-    DispatchQueue.main.asyncAfter(deadline: .now() + 30.0, execute: expire)
+    DispatchQueue.main.asyncAfter(deadline: .now() + PIPStackController.completionLingerSeconds, execute: expire)
   }
 }
 
@@ -687,6 +687,30 @@ final class PIPStackController: NSObject {
   private static let maxSizeKey = "1act.pipMaxDisplaySize"
   private let maxStackCards = 5
 
+  /// How long a completed card keeps its last frame + green check before disappearing.
+  nonisolated static let completionLingerSeconds: Double = envSeconds("ONEACT_PIP_COMPLETION_LINGER_SECONDS", default: 6)
+  /// Fallback when the agent never calls `turn_ended`: an app card with no new action for this
+  /// long is marked completed (check mark), then expires. A later action re-opens it. 0 disables.
+  static let idleCompleteSeconds: Double = envSeconds("ONEACT_PIP_IDLE_COMPLETE_SECONDS", default: 45)
+  private var idleWorkItems: [String: DispatchWorkItem] = [:]
+
+  nonisolated private static func envSeconds(_ key: String, default value: Double) -> Double {
+    if let raw = ProcessInfo.processInfo.environment[key], let v = Double(raw), v >= 0 { return v }
+    return value
+  }
+
+  private func scheduleIdleCompletion(_ presentationId: String) {
+    idleWorkItems[presentationId]?.cancel()
+    guard Self.idleCompleteSeconds > 0 else { return }
+    let item = DispatchWorkItem { [weak self] in
+      guard let self, let card = self.cardsById[presentationId], !card.completed else { return }
+      self.idleWorkItems[presentationId] = nil
+      self.completePresentation(presentationId: presentationId)
+    }
+    idleWorkItems[presentationId] = item
+    DispatchQueue.main.asyncAfter(deadline: .now() + Self.idleCompleteSeconds, execute: item)
+  }
+
   private var panel: NSPanel?
   private var contentView: PIPStackContentView?
   private var cardsById: [String: PIPStackCard] = [:]
@@ -860,6 +884,8 @@ final class PIPStackController: NSObject {
       card.updateImage(cgImage)
     }
 
+    if mode == "app" { scheduleIdleCompletion(presentationId) }
+
     if mode == "app", let targetPid = pid {
       if card.windowId != windowId { stopAppStream(presentationId: presentationId) }
       card.windowId = windowId
@@ -879,6 +905,7 @@ final class PIPStackController: NSObject {
   }
 
   func completePresentation(presentationId: String) {
+    idleWorkItems.removeValue(forKey: presentationId)?.cancel()
     guard let card = cardsById[presentationId] else { return }
     stopAppStream(presentationId: presentationId)
     card.showCompletionEffect { [weak self] in
@@ -889,6 +916,7 @@ final class PIPStackController: NSObject {
   }
 
   func removePresentation(presentationId: String) {
+    idleWorkItems.removeValue(forKey: presentationId)?.cancel()
     removeCardInternal(presentationId)
     presentationOrder.removeAll { $0 == presentationId }
     if presentationOrder.isEmpty {
@@ -965,8 +993,9 @@ final class PIPStackController: NSObject {
       promoteToLead(presentationId)
       layoutStack()
     } else {
-      // Front/lead card click -> focus underlying Chrome tab / IAB / macOS app WITHOUT pausing AI!
-      handleCardFocus(presentationId: presentationId)
+      // A plain click on the lead card does NOT reveal the target. The preview floats over the
+      // host (often over its composer/send button), so a stray click used to raise Chrome or
+      // the target app mid-task. Revealing the target requires the explicit Focus button.
     }
   }
 

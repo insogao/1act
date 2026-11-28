@@ -116,6 +116,27 @@ export class ChromeExtensionBridge {
     this.eventListeners = new Set();
     this.watcher = null;
     this._reloadDebounceTimer = null;
+    this._helloWaiters = new Set();
+    // Chrome suspends an idle MV3 service worker; after a daemon restart the extension only
+    // reconnects when its keepalive alarm fires (Chrome clamps alarms to >= 30 s). When the
+    // extension is known to be installed, calls wait this long for it instead of failing.
+    this.reconnectGraceMs = Number(process.env.ONEACT_EXT_RECONNECT_GRACE_MS ?? 35_000);
+    /** Set by the browser runtime: returns true when the extension is installed and enabled. */
+    this.expectsReconnect = () => false;
+  }
+
+  /** Resolves true once the extension says hello, false after `timeoutMs`. */
+  waitForConnection(timeoutMs) {
+    if (this.isConnected) return Promise.resolve(true);
+    return new Promise((resolve) => {
+      const waiter = (ok) => {
+        clearTimeout(timer);
+        this._helloWaiters.delete(waiter);
+        resolve(ok);
+      };
+      const timer = setTimeout(() => waiter(false), timeoutMs);
+      this._helloWaiters.add(waiter);
+    });
   }
 
   get isConnected() {
@@ -291,6 +312,7 @@ export class ChromeExtensionBridge {
     if (msg.event) {
       if (msg.event === "hello") {
         this.extensionInfo = msg.data || {};
+        for (const waiter of [...this._helloWaiters]) waiter(true);
       }
       for (const fn of this.eventListeners) {
         try {
@@ -313,7 +335,20 @@ export class ChromeExtensionBridge {
     }
   }
 
-  call(method, params = {}, { timeoutMs = 20_000 } = {}) {
+  async call(method, params = {}, options = {}) {
+    if (!this.isConnected && this.reconnectGraceMs > 0) {
+      let expected = false;
+      try {
+        expected = Boolean(this.expectsReconnect());
+      } catch {
+        expected = false;
+      }
+      if (expected) await this.waitForConnection(this.reconnectGraceMs);
+    }
+    return this._callConnected(method, params, options);
+  }
+
+  _callConnected(method, params = {}, { timeoutMs = 20_000 } = {}) {
     if (!this.isConnected) {
       return Promise.reject(
         new Error(

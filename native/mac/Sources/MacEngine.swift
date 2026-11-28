@@ -47,6 +47,12 @@ final class MacComputerUseEngine: @unchecked Sendable {
     "AXRadioGroup", "AXSplitGroup", "AXGroup", "AXStaticText", "AXHeading",
     "AXImage", "AXBrowser", "AXColumn"
   ]
+  /// The app's actual keyboard focus for the snapshot being built. Many list cells report
+  /// AXFocused=true whenever their list has focus, so per-element AXFocused is not trusted.
+  private var snapshotFocusedElement: AXUIElement?
+  /// Generic actions every row/cell exposes; they carry no task information.
+  private let noiseActions: Set<String> = ["AXShowDefaultUI", "AXShowAlternateUI", "AXScrollToVisible"]
+
   private let ignoredRoles: Set<String> = [
     "AXScrollBar", "AXValueIndicator", "AXGrowArea", "AXSplitter"
   ]
@@ -329,6 +335,14 @@ final class MacComputerUseEngine: @unchecked Sendable {
     let pid = app.processIdentifier
     let axApp = AXUIElementCreateApplication(pid)
     AXUIElementSetMessagingTimeout(axApp, 1.0)
+    var focusedRef: CFTypeRef?
+    if AXUIElementCopyAttributeValue(axApp, kAXFocusedUIElementAttribute as CFString, &focusedRef) == .success,
+       let ref = focusedRef, CFGetTypeID(ref) == AXUIElementGetTypeID() {
+      snapshotFocusedElement = (ref as! AXUIElement)
+    } else {
+      snapshotFocusedElement = nil
+    }
+    defer { snapshotFocusedElement = nil }
 
     var cache: [Int: CachedElement] = [:]
     var nextId = 1
@@ -336,6 +350,7 @@ final class MacComputerUseEngine: @unchecked Sendable {
     lines.append("App: \(displayName) (\(bundleId)) [pid=\(pid)]")
 
     var windows = orderedWindows(axApp)
+    var modalFrameForCapture: CGRect?
     // Keep the selected background window consistent across AX, input and capture.
     if let selected = targetWindows[bundleId],
        let i = windows.firstIndex(where: { CFEqual($0, selected) }),
@@ -355,7 +370,46 @@ final class MacComputerUseEngine: @unchecked Sendable {
       var totalNodes = 0
       var visited = Set<AXUIElement>()
       let maxNodes = 600
-      for (wIdx, win) in windows.prefix(6).enumerated() {
+
+      // A sheet/dialog (file picker, confirmation) blocks its window: show only the innermost
+      // one, like the user sees it, instead of the whole window and other windows behind it.
+      var modal: AXUIElement?
+      var cursor = windows[0]
+      for _ in 0..<4 {
+        guard let next = modalChildren(cursor).last else { break }
+        modal = next
+        cursor = next
+      }
+      if let modal {
+        let win = windows[0]
+        modalFrameForCapture = visualFrame(of: modal, depth: 2)
+        let winTitle = axString(win, kAXTitleAttribute) ?? "(untitled)"
+        let frameStr = axFrame(win).map { "[\(Int($0.origin.x)), \(Int($0.origin.y)), \(Int($0.size.width)), \(Int($0.size.height))]" } ?? ""
+        let focusedFlag = (axBool(win, kAXMainAttribute) == true) ? " (main)" : ""
+        lines.append("Window 1: \"\(escapeText(winTitle))\" \(frameStr)\(focusedFlag)")
+        let role = simplifyRole(axString(modal, kAXRoleAttribute) ?? "AXSheet", subrole: axString(modal, kAXSubroleAttribute))
+        let label = firstNonEmpty(axString(modal, kAXTitleAttribute), axString(modal, kAXDescriptionAttribute), nil)
+        var header = "  \(role)"
+        if let label { header += " \"\(escapeText(truncate(label, 120)))\"" }
+        if let ident = axString(modal, "AXIdentifier"), !ident.isEmpty, !ident.hasPrefix("_NS:") { header += " id=\"\(escapeText(ident))\"" }
+        lines.append(header + " (modal: only this is shown; the window behind it is blocked until it closes)")
+        walkAX(
+          element: modal,
+          window: modal,
+          clipFrame: nil,
+          depth: 2,
+          maxDepth: 24,
+          nextId: &nextId,
+          totalNodes: &totalNodes,
+          maxNodes: maxNodes,
+          visited: &visited,
+          cache: &cache,
+          lines: &lines
+        )
+        if totalNodes >= maxNodes { lines.append("  ... (truncated at \(maxNodes) elements)") }
+      }
+
+      for (wIdx, win) in windows.prefix(6).enumerated() where modal == nil {
         let winTitle = axString(win, kAXTitleAttribute) ?? "(untitled)"
         let frame = axFrame(win)
         let frameStr = frame.map { "[\(Int($0.origin.x)), \(Int($0.origin.y)), \(Int($0.size.width)), \(Int($0.size.height))]" } ?? ""
@@ -396,6 +450,11 @@ final class MacComputerUseEngine: @unchecked Sendable {
       if let id = windows.first.flatMap({ windowID($0, pid: pid) }),
          let captured = WindowStreamCapture.captureSingleWindowPng(pid: pid, windowId: id, outputPath: outPath) {
         result["screenshotPath"] = captured
+        // While a sheet/dialog blocks the window, the image shows only that modal (matches the AX scope).
+        if let modalFrame = modalFrameForCapture, let windowFrame = windows.first.flatMap({ axFrame($0) }),
+           WindowStreamCapture.cropPng(atPath: captured, windowFrame: windowFrame, to: modalFrame) {
+          result["screenshotScope"] = "modal"
+        }
       } else {
         result["screenshotError"] = "Could not capture the selected window. Verify screen capture in 1Act setup."
       }
@@ -438,7 +497,7 @@ final class MacComputerUseEngine: @unchecked Sendable {
       let placeholder = axString(child, kAXPlaceholderValueAttribute)
       let help = axString(child, kAXHelpAttribute)
       let enabled = axBool(child, kAXEnabledAttribute)
-      let focused = axBool(child, kAXFocusedAttribute)
+      let focused: Bool? = snapshotFocusedElement.map { CFEqual($0, child) }
       let selected = axBool(child, kAXSelectedAttribute)
       let actions = axActionNames(child)
 
@@ -447,7 +506,10 @@ final class MacComputerUseEngine: @unchecked Sendable {
       let isVisibleFrame = frame == nil || (frame!.size.width > 0 && frame!.size.height > 0)
 
       let shouldEmit: Bool
-      if !isVisibleFrame && !isInteractive {
+      if role == "AXCell" && !hasText && focused != true && selected != true {
+        // Empty wrapper cell: its text is reported on the row / child text instead.
+        shouldEmit = false
+      } else if !isVisibleFrame && !isInteractive {
         shouldEmit = false
       } else if isInteractive {
         shouldEmit = true
@@ -472,7 +534,10 @@ final class MacComputerUseEngine: @unchecked Sendable {
         }
 
         parts.append(shortRole)
-        let label = firstNonEmpty(title, desc, help)
+        var label = firstNonEmpty(title, desc, help)
+        if label == nil, (value ?? "").isEmpty, role == "AXRow" || role == "AXOutlineRow" {
+          label = firstDescendantText(child, depth: 3)
+        }
         if let label = label { parts.append("\"\(escapeText(truncate(label, 120)))\"") }
         if let val = value, !val.isEmpty, val != label {
           parts.append("value=\"\(escapeText(truncate(val, 160)))\"")
@@ -485,8 +550,13 @@ final class MacComputerUseEngine: @unchecked Sendable {
         if focused == true { flags.append("focused") }
         if selected == true { flags.append("selected") }
         if !flags.isEmpty { parts.append("(\(flags.joined(separator: ", ")))") }
+        // Stable developer identifier (e.g. OKButton, CancelButton, PathTextField); survives
+        // localization unlike titles. AppKit's auto-generated "_NS:" identifiers are noise.
+        if let ident = axString(child, "AXIdentifier"), !ident.isEmpty, !ident.hasPrefix("_NS:"), ident.count <= 60 {
+          parts.append("id=\"\(escapeText(ident))\"")
+        }
 
-        var extraActions = actions.filter { $0 != "AXPress" && $0 != "AXShowMenu" && $0.hasPrefix("AX") }
+        var extraActions = actions.filter { $0 != "AXPress" && $0 != "AXShowMenu" && $0.hasPrefix("AX") && !noiseActions.contains($0) }
           .map { String($0.dropFirst(2)) }
         if actions.contains("AXShowMenu") { extraActions.append("ShowMenu") }
         if !extraActions.isEmpty { parts.append("[actions: \(extraActions.prefix(4).joined(separator: ", "))]") }
@@ -566,16 +636,26 @@ final class MacComputerUseEngine: @unchecked Sendable {
     }.map(\.element)
   }
 
-  /// Match public AX and CG frames; never guess by the first process window.
-  private func windowID(_ window: AXUIElement, pid: pid_t) -> CGWindowID? {
-    guard let frame = axFrame(window) else { return nil }
+  private func windowCandidates(pid: pid_t) -> [WindowIdentity.Candidate] {
     let candidates = collectVisibleWindowsByPid()[Int(pid)] ?? []
-    let matches = candidates.compactMap { item -> WindowIdentity.Candidate? in
+    return candidates.compactMap { item -> WindowIdentity.Candidate? in
       guard let id = item["id"] as? Int, let bounds = item["bounds"] as? [String: Any],
             let rect = CGRect(dictionaryRepresentation: bounds as CFDictionary) else { return nil }
       return WindowIdentity.Candidate(id: CGWindowID(id), title: item["title"] as? String ?? "", frame: rect)
     }
-    return WindowIdentity.choose(frame: frame, title: axString(window, kAXTitleAttribute) ?? "", candidates: matches)
+  }
+
+  /// Match public AX and CG frames; never guess by the first process window.
+  private func windowID(_ window: AXUIElement, pid: pid_t) -> CGWindowID? {
+    guard let frame = axFrame(window) else { return nil }
+    return WindowIdentity.choose(frame: frame, title: axString(window, kAXTitleAttribute) ?? "", candidates: windowCandidates(pid: pid))
+  }
+
+  /// Input routing only: exact match first, then a unique containing window for in-window dialogs.
+  private func inputWindowID(_ window: AXUIElement, pid: pid_t) -> CGWindowID? {
+    if let id = windowID(window, pid: pid) { return id }
+    guard let frame = axFrame(window) else { return nil }
+    return WindowIdentity.chooseContaining(frame: frame, candidates: windowCandidates(pid: pid))
   }
 
   private func prepareInput(_ app: NSRunningApplication, window: AXUIElement? = nil, foreground: Bool) throws {
@@ -598,7 +678,7 @@ final class MacComputerUseEngine: @unchecked Sendable {
       guard let modal = modalChildren(inputWindow).last else { break }
       inputWindow = modal
     }
-    guard let id = windowID(inputWindow, pid: app.processIdentifier) else {
+    guard let id = inputWindowID(inputWindow, pid: app.processIdentifier) else {
       throw NSError(domain: "OneActMac", code: 409, userInfo: [NSLocalizedDescriptionKey: "Could not identify the exact background input window. No input was sent."])
     }
     inputDestination = try backgroundInput.prepare(pid: app.processIdentifier, windowId: id)
@@ -1095,6 +1175,31 @@ final class MacComputerUseEngine: @unchecked Sendable {
     guard AXUIElementCopyActionNames(el, &arr) == .success, let names = arr as? [String] else { return [] }
     return names
   }
+  /// Remote (XPC-hosted) sheets such as the file picker can report a frame smaller than what is
+  /// drawn; the union with their children's frames covers the visible panel including its buttons.
+  private func visualFrame(of element: AXUIElement, depth: Int) -> CGRect? {
+    var result = axFrame(element).flatMap { $0.width > 0 && $0.height > 0 ? $0 : nil }
+    guard depth > 0, let children = axChildren(element) else { return result }
+    for child in children {
+      if let f = visualFrame(of: child, depth: depth - 1) {
+        result = result.map { $0.union(f) } ?? f
+      }
+    }
+    return result
+  }
+
+  /// Text of the first static text / labelled descendant, used to label textless rows.
+  private func firstDescendantText(_ element: AXUIElement, depth: Int) -> String? {
+    guard depth > 0, let children = axChildren(element) else { return nil }
+    for child in children {
+      if let text = firstNonEmpty(axString(child, kAXTitleAttribute), axString(child, kAXDescriptionAttribute), axValueString(child)) {
+        return text
+      }
+      if let nested = firstDescendantText(child, depth: depth - 1) { return nested }
+    }
+    return nil
+  }
+
   private func firstNonEmpty(_ values: String?...) -> String? {
     for v in values {
       if let s = v?.trimmingCharacters(in: .whitespacesAndNewlines), !s.isEmpty { return s }
