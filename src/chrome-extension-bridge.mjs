@@ -80,7 +80,7 @@ function parseWsFrames(buffer) {
       payload = buffer.subarray(pos, pos + payloadLen);
     }
 
-    frames.push({ opcode, payload });
+    frames.push({ opcode, payload, fin: Boolean(b0 & 0x80) });
     offset = pos + payloadLen;
   }
 
@@ -119,7 +119,7 @@ export class ChromeExtensionBridge {
   }
 
   get isConnected() {
-    return Boolean(this.clientSocket && !this.clientSocket.destroyed);
+    return Boolean(this.clientSocket && !this.clientSocket.destroyed && this.extensionInfo);
   }
 
   get bridgeUrl() {
@@ -211,8 +211,11 @@ export class ChromeExtensionBridge {
         this.clientSocket.destroy();
       }
       this.clientSocket = socket;
+      this.extensionInfo = null;
 
       let buf = Buffer.alloc(0);
+      let fragments = [];
+      let fragmentBytes = 0;
       socket.on("data", (chunk) => {
         buf = Buffer.concat([buf, chunk]);
         const { frames, remaining } = parseWsFrames(buf);
@@ -226,8 +229,21 @@ export class ChromeExtensionBridge {
             socket.write(encodeWsPongFrame(frame.payload));
             continue;
           }
-          if (frame.opcode === 0x1) {
-            this._handleMessage(frame.payload.toString("utf8"));
+          if (frame.opcode === 0x1 || frame.opcode === 0x0) {
+            // Browser WebSockets fragment large screenshot messages. Parse JSON
+            // only after FIN; control frames (ping/close) may occur in between.
+            if ((frame.opcode === 0x0 && fragments.length === 0) || (frame.opcode === 0x1 && fragments.length > 0)) {
+              socket.destroy();
+              return;
+            }
+            fragments.push(frame.payload);
+            fragmentBytes += frame.payload.length;
+            if (fragmentBytes > 64 * 1024 * 1024) { socket.destroy(); return; }
+            if (frame.fin) {
+              this._handleMessage(Buffer.concat(fragments, fragmentBytes).toString("utf8"));
+              fragments = [];
+              fragmentBytes = 0;
+            }
           }
         }
       });

@@ -7,6 +7,7 @@ struct CachedElement {
   let element: AXUIElement
   let role: String
   let frame: CGRect?
+  let window: AXUIElement
 }
 
 /// Native macOS Computer Use engine for 1Act:
@@ -18,6 +19,11 @@ struct CachedElement {
 final class MacComputerUseEngine: @unchecked Sendable {
   private var elementCache: [String: [Int: CachedElement]] = [:]
   private var appWindowFrameCache: [String: CGRect] = [:]
+  private var targetWindows: [String: AXUIElement] = [:]
+  // A private source keeps synthetic modifier state independent of the user's keyboard.
+  private let eventSource = CGEventSource(stateID: .privateState)
+  private let backgroundInput = BackgroundInput()
+  private var inputDestination: BackgroundInput.Destination?
   private var activeAppPresentationIds: Set<String> = []
   private var focusRestoreTarget: NSRunningApplication?
 
@@ -39,7 +45,7 @@ final class MacComputerUseEngine: @unchecked Sendable {
     "AXWindow", "AXSheet", "AXDialog", "AXDrawer", "AXToolbar", "AXTabGroup",
     "AXScrollArea", "AXTable", "AXOutline", "AXList", "AXWebArea", "AXMenu",
     "AXRadioGroup", "AXSplitGroup", "AXGroup", "AXStaticText", "AXHeading",
-    "AXImage"
+    "AXImage", "AXBrowser", "AXColumn"
   ]
   private let ignoredRoles: Set<String> = [
     "AXScrollBar", "AXValueIndicator", "AXGrowArea", "AXSplitter"
@@ -80,7 +86,8 @@ final class MacComputerUseEngine: @unchecked Sendable {
       "pid": Int(ProcessInfo.processInfo.processIdentifier),
       "bundleId": Bundle.main.bundleIdentifier ?? "(unbundled)",
       "executable": Bundle.main.executablePath ?? CommandLine.arguments.first ?? "",
-      "platform": "darwin"
+      "platform": "darwin",
+      "frontmostPID": Int(NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0)
     ]
   }
 
@@ -154,13 +161,14 @@ final class MacComputerUseEngine: @unchecked Sendable {
       else { continue }
       if let bounds = win[kCGWindowBounds as String] as? [String: Any],
          let w = bounds["Width"] as? Double, let h = bounds["Height"] as? Double,
-         w < 40 || h < 40 {
+         w < 100 || h < 50 {
         continue
       }
       result[pid, default: []].append([
         "id": winId,
         "app": (win[kCGWindowOwnerName as String] as? String) ?? "",
-        "title": (win[kCGWindowName as String] as? String) ?? ""
+        "title": (win[kCGWindowName as String] as? String) ?? "",
+        "bounds": win[kCGWindowBounds as String] ?? [:]
       ])
     }
     return result
@@ -251,11 +259,8 @@ final class MacComputerUseEngine: @unchecked Sendable {
     let bundleId = String(presentationId.dropFirst(4))
     guard let app = findRunningApp(bundleId) else { return }
     let axApp = AXUIElementCreateApplication(app.processIdentifier)
-    var winsRef: CFTypeRef?
-    if AXUIElementCopyAttributeValue(axApp, kAXWindowsAttribute as CFString, &winsRef) == .success,
-       let wins = winsRef as? [AXUIElement],
-       let firstWin = wins.first {
-      AXUIElementPerformAction(firstWin, kAXRaiseAction as CFString)
+    if let window = targetWindows[bundleId] ?? orderedWindows(axApp).first {
+      AXUIElementPerformAction(window, kAXRaiseAction as CFString)
     }
     app.activate(options: [.activateAllWindows])
   }
@@ -286,9 +291,10 @@ final class MacComputerUseEngine: @unchecked Sendable {
     let presentationId = "app:\(bundleId)"
     let name = app.localizedName ?? bundleId
     let pid = app.processIdentifier
+    let windowId = targetWindows[bundleId].flatMap { windowID($0, pid: pid) }
     activeAppPresentationIds.insert(presentationId)
     DispatchQueue.main.async { [weak self] in
-      self?.pipStack?.upsertPresentation(presentationId: presentationId, mode: "app", title: name, base64: nil, pid: pid)
+      self?.pipStack?.upsertPresentation(presentationId: presentationId, mode: "app", title: name, base64: nil, pid: pid, windowId: windowId)
     }
   }
 
@@ -298,7 +304,7 @@ final class MacComputerUseEngine: @unchecked Sendable {
     let winFrame = appWindowFrameCache[bundleId]
     DispatchQueue.main.async { [weak self] in
       guard let self = self else { return }
-      self.cursorWindow?.moveTo(cgPoint: point, click: click)
+      // Render the agent cursor inside the preview only; never over the user's desktop.
       if let f = winFrame, f.width > 1, f.height > 1 {
         let nx = Double((point.x - f.origin.x) / f.width)
         let ny = Double((point.y - f.origin.y) / f.height)
@@ -322,17 +328,23 @@ final class MacComputerUseEngine: @unchecked Sendable {
     let displayName = app.localizedName ?? bundleId
     let pid = app.processIdentifier
     let axApp = AXUIElementCreateApplication(pid)
-
-    ensurePipForApp(app)
+    AXUIElementSetMessagingTimeout(axApp, 1.0)
 
     var cache: [Int: CachedElement] = [:]
     var nextId = 1
     var lines: [String] = []
     lines.append("App: \(displayName) (\(bundleId)) [pid=\(pid)]")
 
-    var windowsRef: CFTypeRef?
-    let winErr = AXUIElementCopyAttributeValue(axApp, kAXWindowsAttribute as CFString, &windowsRef)
-    let windows = (winErr == .success ? (windowsRef as? [AXUIElement]) : nil) ?? []
+    var windows = orderedWindows(axApp)
+    // Keep the selected background window consistent across AX, input and capture.
+    if let selected = targetWindows[bundleId],
+       let i = windows.firstIndex(where: { CFEqual($0, selected) }),
+       modalChildren(windows[0]).isEmpty,
+       NSWorkspace.shared.frontmostApplication?.processIdentifier != pid {
+      windows.insert(windows.remove(at: i), at: 0)
+    }
+    targetWindows[bundleId] = windows.first
+    ensurePipForApp(app)
 
     if windows.isEmpty {
       lines.append("  (no visible windows — app may be minimized or have no open window)")
@@ -341,6 +353,7 @@ final class MacComputerUseEngine: @unchecked Sendable {
         appWindowFrameCache[bundleId] = firstFrame
       }
       var totalNodes = 0
+      var visited = Set<AXUIElement>()
       let maxNodes = 600
       for (wIdx, win) in windows.prefix(6).enumerated() {
         let winTitle = axString(win, kAXTitleAttribute) ?? "(untitled)"
@@ -350,11 +363,14 @@ final class MacComputerUseEngine: @unchecked Sendable {
         lines.append("Window \(wIdx + 1): \"\(escapeText(winTitle))\" \(frameStr)\(focusedFlag)")
         walkAX(
           element: win,
+          window: win,
+          clipFrame: nil,
           depth: 1,
-          maxDepth: 14,
+          maxDepth: 24,
           nextId: &nextId,
           totalNodes: &totalNodes,
           maxNodes: maxNodes,
+          visited: &visited,
           cache: &cache,
           lines: &lines
         )
@@ -377,8 +393,11 @@ final class MacComputerUseEngine: @unchecked Sendable {
 
     if includeScreenshot {
       let outPath = screenshotPath ?? "/tmp/1act-app-\(pid)-\(Int(Date().timeIntervalSince1970 * 1000)).png"
-      if let captured = WindowStreamCapture.captureSingleWindowPng(pid: pid, outputPath: outPath) {
+      if let id = windows.first.flatMap({ windowID($0, pid: pid) }),
+         let captured = WindowStreamCapture.captureSingleWindowPng(pid: pid, windowId: id, outputPath: outPath) {
         result["screenshotPath"] = captured
+      } else {
+        result["screenshotError"] = "Could not capture the selected window. Verify screen capture in 1Act setup."
       }
     }
 
@@ -387,21 +406,30 @@ final class MacComputerUseEngine: @unchecked Sendable {
 
   private func walkAX(
     element: AXUIElement,
+    window: AXUIElement,
+    clipFrame: CGRect?,
     depth: Int,
     maxDepth: Int,
     nextId: inout Int,
     totalNodes: inout Int,
     maxNodes: Int,
+    visited: inout Set<AXUIElement>,
     cache: inout [Int: CachedElement],
     lines: inout [String]
   ) {
     if depth > maxDepth || totalNodes >= maxNodes { return }
+    // Count traversed nodes, including invisible wrappers, and deduplicate alternate AX paths.
+    guard visited.insert(element).inserted else { return }
     guard let children = axChildren(element) else { return }
 
     for child in children {
       if totalNodes >= maxNodes { break }
+      if visited.contains(child) { continue }
       let role = axString(child, kAXRoleAttribute) ?? ""
       if ignoredRoles.contains(role) { continue }
+      let frame = axFrame(child)
+      if let clip = clipFrame, let frame = frame, frame.width > 0, frame.height > 0, !clip.intersects(frame) { continue }
+      totalNodes += 1
 
       let subrole = axString(child, kAXSubroleAttribute)
       let title = axString(child, kAXTitleAttribute)
@@ -412,7 +440,6 @@ final class MacComputerUseEngine: @unchecked Sendable {
       let enabled = axBool(child, kAXEnabledAttribute)
       let focused = axBool(child, kAXFocusedAttribute)
       let selected = axBool(child, kAXSelectedAttribute)
-      let frame = axFrame(child)
       let actions = axActionNames(child)
 
       let isInteractive = interactiveRoles.contains(role) || actions.contains("AXPress")
@@ -433,7 +460,6 @@ final class MacComputerUseEngine: @unchecked Sendable {
       }
 
       if shouldEmit {
-        totalNodes += 1
         let shortRole = simplifyRole(role, subrole: subrole)
         let indent = String(repeating: "  ", count: depth)
         var parts: [String] = []
@@ -441,7 +467,7 @@ final class MacComputerUseEngine: @unchecked Sendable {
         if isInteractive || role == "AXStaticText" || role == "AXHeading" || role == "AXWebArea" || role == "AXScrollArea" {
           let id = nextId
           nextId += 1
-          cache[id] = CachedElement(element: child, role: role, frame: frame)
+          cache[id] = CachedElement(element: child, role: role, frame: frame, window: window)
           parts.append("[\(id)]")
         }
 
@@ -470,11 +496,14 @@ final class MacComputerUseEngine: @unchecked Sendable {
 
       walkAX(
         element: child,
-        depth: shouldEmit ? depth + 1 : depth,
+        window: (role == "AXSheet" || role == "AXDialog") ? child : window,
+        clipFrame: (role == "AXScrollArea" || role == "AXBrowser") ? frame : clipFrame,
+        depth: depth + 1,
         maxDepth: maxDepth,
         nextId: &nextId,
         totalNodes: &totalNodes,
         maxNodes: maxNodes,
+        visited: &visited,
         cache: &cache,
         lines: &lines
       )
@@ -507,23 +536,78 @@ final class MacComputerUseEngine: @unchecked Sendable {
   }
 
   private func primaryWindowId(for pid: pid_t) -> Int64? {
-    let windows = collectVisibleWindowsByPid()[Int(pid)]
-    if let id = windows?.first?["id"] as? Int { return Int64(id) }
-    return nil
+    let app = NSRunningApplication(processIdentifier: pid)
+    let window = app?.bundleIdentifier.flatMap { targetWindows[$0] }
+      ?? orderedWindows(AXUIElementCreateApplication(pid)).first
+    return window.flatMap { windowID($0, pid: pid) }.map(Int64.init)
+  }
+
+  private func modalChildren(_ window: AXUIElement) -> [AXUIElement] {
+    axElements(window, "AXSheets") + axElements(window, "AXChildren").filter {
+      let role = axString($0, kAXRoleAttribute) ?? ""
+      return role == "AXSheet" || role == "AXDialog"
+    }
+  }
+
+  private func orderedWindows(_ axApp: AXUIElement) -> [AXUIElement] {
+    let windows = axElements(axApp, kAXWindowsAttribute).filter {
+      guard let frame = axFrame($0) else { return true }
+      return frame.width >= 100 && frame.height >= 50 && axBool($0, kAXMinimizedAttribute) != true
+    }
+    func rank(_ window: AXUIElement) -> Int {
+      if !modalChildren(window).isEmpty { return 3 }
+      if axBool(window, kAXFocusedAttribute) == true { return 2 }
+      if axBool(window, kAXMainAttribute) == true { return 1 }
+      return 0
+    }
+    return windows.enumerated().sorted {
+      let a = rank($0.element), b = rank($1.element)
+      return a == b ? $0.offset < $1.offset : a > b
+    }.map(\.element)
+  }
+
+  /// Match public AX and CG frames; never guess by the first process window.
+  private func windowID(_ window: AXUIElement, pid: pid_t) -> CGWindowID? {
+    guard let frame = axFrame(window) else { return nil }
+    let candidates = collectVisibleWindowsByPid()[Int(pid)] ?? []
+    let matches = candidates.compactMap { item -> WindowIdentity.Candidate? in
+      guard let id = item["id"] as? Int, let bounds = item["bounds"] as? [String: Any],
+            let rect = CGRect(dictionaryRepresentation: bounds as CFDictionary) else { return nil }
+      return WindowIdentity.Candidate(id: CGWindowID(id), title: item["title"] as? String ?? "", frame: rect)
+    }
+    return WindowIdentity.choose(frame: frame, title: axString(window, kAXTitleAttribute) ?? "", candidates: matches)
+  }
+
+  private func prepareInput(_ app: NSRunningApplication, window: AXUIElement? = nil, foreground: Bool) throws {
+    let bundleId = app.bundleIdentifier ?? ""
+    let windows = orderedWindows(AXUIElementCreateApplication(app.processIdentifier))
+    let selected = window ?? windows.first(where: { !modalChildren($0).isEmpty })
+      ?? targetWindows[bundleId] ?? windows.first
+    if let selected = selected {
+      targetWindows[bundleId] = selected
+      appWindowFrameCache[bundleId] = axFrame(selected)
+
+    }
+    guard !foreground else {
+      throw NSError(domain: "OneActMac", code: 409, userInfo: [NSLocalizedDescriptionKey: "Foreground input is disabled. 1Act never activates an app as an input fallback."])
+    }
+    guard var inputWindow = selected else {
+      throw NSError(domain: "OneActMac", code: 404, userInfo: [NSLocalizedDescriptionKey: "No observed input window. Read the app state first."])
+    }
+    for _ in 0..<4 {
+      guard let modal = modalChildren(inputWindow).last else { break }
+      inputWindow = modal
+    }
+    guard let id = windowID(inputWindow, pid: app.processIdentifier) else {
+      throw NSError(domain: "OneActMac", code: 409, userInfo: [NSLocalizedDescriptionKey: "Could not identify the exact background input window. No input was sent."])
+    }
+    inputDestination = try backgroundInput.prepare(pid: app.processIdentifier, windowId: id)
   }
 
   private func postEvent(_ event: CGEvent?, pid: pid_t, windowId: Int64? = nil, foreground: Bool) {
     guard let ev = event else { return }
-    if let wid = windowId {
-      // Tag target window number (CGEventField 91 = mouseEventWindowUnderMousePointer)
-      ev.setIntegerValueField(.mouseEventWindowUnderMousePointer, value: wid)
-      ev.setIntegerValueField(.mouseEventWindowUnderMousePointerThatCanHandleThisEvent, value: wid)
-    }
-    if foreground {
-      ev.post(tap: .cghidEventTap)
-    } else {
-      ev.postToPid(pid)
-    }
+    guard !foreground, let destination = inputDestination else { return }
+    backgroundInput.post(ev, to: destination)
   }
 
   func click(
@@ -538,10 +622,10 @@ final class MacComputerUseEngine: @unchecked Sendable {
     foreground: Bool = false
   ) throws {
     try checkNotCancelled()
-    let app = try ensureApp(appQuery, activate: foreground)
+    let app = try ensureApp(appQuery, activate: false)
     let bundleId = app.bundleIdentifier ?? appQuery
     let pid = app.processIdentifier
-    let wid = primaryWindowId(for: pid)
+    var wid = primaryWindowId(for: pid)
     ensurePipForApp(app)
 
     let isPlainLeftSingle = (mouseButton == "left" || mouseButton == "l") && clickCount == 1 && key == nil && (durationMs ?? 0) == 0
@@ -553,6 +637,8 @@ final class MacComputerUseEngine: @unchecked Sendable {
           NSLocalizedDescriptionKey: "Element index \(idx) not found for \(bundleId). Call getAXState() first."
         ])
       }
+      try prepareInput(app, window: cached.window, foreground: foreground)
+      wid = windowID(cached.window, pid: pid).map(Int64.init)
       if let liveFrame = axFrame(cached.element) ?? cached.frame {
         targetPoint = CGPoint(x: liveFrame.midX, y: liveFrame.midY)
         animateCursors(bundleId: bundleId, point: targetPoint!, click: true)
@@ -573,6 +659,8 @@ final class MacComputerUseEngine: @unchecked Sendable {
         throw NSError(domain: "OneActMac", code: 422, userInfo: [NSLocalizedDescriptionKey: "Element \(idx) has no clickable screen frame and AXPress failed."])
       }
     } else if let px = x, let py = y {
+      try prepareInput(app, foreground: foreground)
+      wid = primaryWindowId(for: pid)
       targetPoint = CGPoint(x: px, y: py)
       animateCursors(bundleId: bundleId, point: targetPoint!, click: true)
     } else {
@@ -598,13 +686,13 @@ final class MacComputerUseEngine: @unchecked Sendable {
 
     let holdUs = UInt32(max(0, min(durationMs ?? 0, 30_000))) * 1000
     for c in 1...max(1, clickCount) {
-      let down = CGEvent(mouseEventSource: nil, mouseType: downType, mouseCursorPosition: pt, mouseButton: button)
+      let down = CGEvent(mouseEventSource: eventSource, mouseType: downType, mouseCursorPosition: pt, mouseButton: button)
       down?.setIntegerValueField(.mouseEventClickState, value: Int64(c))
       down?.flags = flags
       postEvent(down, pid: pid, windowId: wid, foreground: foreground)
       if holdUs > 0 { usleep(holdUs) } else { usleep(25_000) }
 
-      let up = CGEvent(mouseEventSource: nil, mouseType: upType, mouseCursorPosition: pt, mouseButton: button)
+      let up = CGEvent(mouseEventSource: eventSource, mouseType: upType, mouseCursorPosition: pt, mouseButton: button)
       up?.setIntegerValueField(.mouseEventClickState, value: Int64(c))
       up?.flags = flags
       postEvent(up, pid: pid, windowId: wid, foreground: foreground)
@@ -619,7 +707,8 @@ final class MacComputerUseEngine: @unchecked Sendable {
 
   func drag(appQuery: String, fromX: Double, fromY: Double, toX: Double, toY: Double, foreground: Bool = false) throws {
     try checkNotCancelled()
-    let app = try ensureApp(appQuery, activate: foreground)
+    let app = try ensureApp(appQuery, activate: false)
+    try prepareInput(app, foreground: foreground)
     let bundleId = app.bundleIdentifier ?? appQuery
     let pid = app.processIdentifier
     let wid = primaryWindowId(for: pid)
@@ -630,7 +719,7 @@ final class MacComputerUseEngine: @unchecked Sendable {
     animateCursors(bundleId: bundleId, point: start, click: false)
     usleep(200_000)
 
-    postEvent(CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown, mouseCursorPosition: start, mouseButton: .left), pid: pid, windowId: wid, foreground: foreground)
+    postEvent(CGEvent(mouseEventSource: eventSource, mouseType: .leftMouseDown, mouseCursorPosition: start, mouseButton: .left), pid: pid, windowId: wid, foreground: foreground)
     usleep(40_000)
     animateCursors(bundleId: bundleId, point: end, click: false)
 
@@ -639,16 +728,16 @@ final class MacComputerUseEngine: @unchecked Sendable {
       try checkNotCancelled()
       let t = Double(i) / Double(steps)
       let pt = CGPoint(x: fromX + (toX - fromX) * t, y: fromY + (toY - fromY) * t)
-      postEvent(CGEvent(mouseEventSource: nil, mouseType: .leftMouseDragged, mouseCursorPosition: pt, mouseButton: .left), pid: pid, windowId: wid, foreground: foreground)
+      postEvent(CGEvent(mouseEventSource: eventSource, mouseType: .leftMouseDragged, mouseCursorPosition: pt, mouseButton: .left), pid: pid, windowId: wid, foreground: foreground)
       usleep(18_000)
     }
-    postEvent(CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp, mouseCursorPosition: end, mouseButton: .left), pid: pid, windowId: wid, foreground: foreground)
+    postEvent(CGEvent(mouseEventSource: eventSource, mouseType: .leftMouseUp, mouseCursorPosition: end, mouseButton: .left), pid: pid, windowId: wid, foreground: foreground)
     usleep(120_000)
   }
 
   func scroll(appQuery: String, elementIndex: Int?, x: Double?, y: Double?, direction: String, pages: Double, foreground: Bool = false) throws {
     try checkNotCancelled()
-    let app = try ensureApp(appQuery, activate: foreground)
+    let app = try ensureApp(appQuery, activate: false)
     let bundleId = app.bundleIdentifier ?? appQuery
     let pid = app.processIdentifier
     let wid = primaryWindowId(for: pid)
@@ -659,9 +748,13 @@ final class MacComputerUseEngine: @unchecked Sendable {
       guard let cached = elementCache[bundleId]?[idx] else {
         throw NSError(domain: "OneActMac", code: 404, userInfo: [NSLocalizedDescriptionKey: "Element index \(idx) not found."])
       }
+      try prepareInput(app, window: cached.window, foreground: foreground)
       if let f = axFrame(cached.element) ?? cached.frame { pt = CGPoint(x: f.midX, y: f.midY) }
     } else if let px = x, let py = y {
+      try prepareInput(app, foreground: foreground)
       pt = CGPoint(x: px, y: py)
+    } else {
+      throw NSError(domain: "OneActMac", code: 400, userInfo: [NSLocalizedDescriptionKey: "scroll requires an observed element or coordinates."])
     }
 
     if let p = pt {
@@ -684,7 +777,7 @@ final class MacComputerUseEngine: @unchecked Sendable {
 
     for _ in 0..<chunks {
       try checkNotCancelled()
-      let ev = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 2, wheel1: dy, wheel2: dx, wheel3: 0)
+      let ev = CGEvent(scrollWheelEvent2Source: eventSource, units: .pixel, wheelCount: 2, wheel1: dy, wheel2: dx, wheel3: 0)
       if let p = pt { ev?.location = p }
       postEvent(ev, pid: pid, windowId: wid, foreground: foreground)
       usleep(25_000)
@@ -764,7 +857,8 @@ final class MacComputerUseEngine: @unchecked Sendable {
 
   func pressKey(appQuery: String, key: String, durationMs: Int?, foreground: Bool = false) throws {
     try checkNotCancelled()
-    let app = try ensureApp(appQuery, activate: foreground)
+    let app = try ensureApp(appQuery, activate: false)
+    try prepareInput(app, foreground: foreground)
     let pid = app.processIdentifier
     ensurePipForApp(app)
     let (flags, keyCodeOpt) = parseKeyChord(key)
@@ -772,27 +866,31 @@ final class MacComputerUseEngine: @unchecked Sendable {
       throw NSError(domain: "OneActMac", code: 400, userInfo: [NSLocalizedDescriptionKey: "Unsupported key: '\(key)'"])
     }
     let holdUs = UInt32(max(0, min(durationMs ?? 0, 30_000))) * 1000
-    postKeyEvent(keyCode: keyCode, flags: flags, down: true, pid: pid, foreground: foreground)
-    if holdUs > 0 { usleep(holdUs) } else { usleep(25_000) }
-    postKeyEvent(keyCode: keyCode, flags: flags, down: false, pid: pid, foreground: foreground)
+    withModifiers(flags, pid: pid, foreground: foreground) {
+      postKeyEvent(keyCode: keyCode, flags: flags, down: true, pid: pid, foreground: foreground)
+      if holdUs > 0 { usleep(holdUs) } else { usleep(25_000) }
+      postKeyEvent(keyCode: keyCode, flags: flags, down: false, pid: pid, foreground: foreground)
+    }
     usleep(100_000)
   }
 
   func typeText(appQuery: String, text: String, foreground: Bool = false) throws {
     try checkNotCancelled()
-    let app = try ensureApp(appQuery, activate: foreground)
+    let app = try ensureApp(appQuery, activate: false)
+    try prepareInput(app, foreground: foreground)
     let pid = app.processIdentifier
     ensurePipForApp(app)
     let utf16 = Array(text.utf16)
     var offset = 0
     while offset < utf16.count {
       try checkNotCancelled()
-      let end = min(offset + 16, utf16.count)
+      var end = min(offset + 16, utf16.count)
+      if end < utf16.count && (0xD800...0xDBFF).contains(utf16[end - 1]) { end -= 1 }
       var slice = Array(utf16[offset..<end])
-      let down = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: true)
+      let down = CGEvent(keyboardEventSource: eventSource, virtualKey: 0, keyDown: true)
       down?.keyboardSetUnicodeString(stringLength: slice.count, unicodeString: &slice)
       postEvent(down, pid: pid, foreground: foreground)
-      let up = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: false)
+      let up = CGEvent(keyboardEventSource: eventSource, virtualKey: 0, keyDown: false)
       up?.keyboardSetUnicodeString(stringLength: slice.count, unicodeString: &slice)
       postEvent(up, pid: pid, foreground: foreground)
       usleep(15_000)
@@ -803,7 +901,16 @@ final class MacComputerUseEngine: @unchecked Sendable {
 
   func paste(appQuery: String, text: String, format: String, foreground: Bool = false) throws {
     try checkNotCancelled()
-    let app = try ensureApp(appQuery, activate: foreground)
+    // Plain text can be delivered directly to the routed input process. A remote
+    // ViewBridge paste may read the shared pasteboard only after we have restored
+    // it, inserting the user's old clipboard instead. Direct Unicode delivery
+    // avoids that race entirely and leaves the user's pasteboard untouched.
+    if format != "html" {
+      try typeText(appQuery: appQuery, text: text, foreground: foreground)
+      return
+    }
+    let app = try ensureApp(appQuery, activate: false)
+    try prepareInput(app, foreground: foreground)
     let pid = app.processIdentifier
     ensurePipForApp(app)
     let pb = NSPasteboard.general
@@ -826,27 +933,55 @@ final class MacComputerUseEngine: @unchecked Sendable {
     } else {
       pb.setString(text, forType: .string)
     }
-
-    postKeyEvent(keyCode: 9, flags: .maskCommand, down: true, pid: pid, foreground: foreground)
-    usleep(25_000)
-    postKeyEvent(keyCode: 9, flags: .maskCommand, down: false, pid: pid, foreground: foreground)
-    usleep(160_000)
-
-    pb.clearContents()
-    if !savedItems.isEmpty {
-      let restored: [NSPasteboardItem] = savedItems.map { dict in
-        let item = NSPasteboardItem()
-        for (t, data) in dict { item.setData(data, forType: t) }
-        return item
+    let pasteChangeCount = pb.changeCount
+    defer {
+      // Do not overwrite something the user copied while the paste was running.
+      if pb.changeCount == pasteChangeCount {
+        pb.clearContents()
+        let restored: [NSPasteboardItem] = savedItems.map { dict in
+          let item = NSPasteboardItem()
+          for (t, data) in dict { item.setData(data, forType: t) }
+          return item
+        }
+        if !restored.isEmpty { pb.writeObjects(restored) }
       }
-      pb.writeObjects(restored)
     }
+    withModifiers(.maskCommand, pid: pid, foreground: foreground) {
+      postKeyEvent(keyCode: 9, flags: .maskCommand, down: true, pid: pid, foreground: foreground)
+      usleep(25_000)
+      postKeyEvent(keyCode: 9, flags: .maskCommand, down: false, pid: pid, foreground: foreground)
+    }
+    usleep(250_000)
   }
 
   // MARK: Keycode & AX Helpers
 
+  private func withModifiers(_ flags: CGEventFlags, pid: pid_t, foreground: Bool, body: () -> Void) {
+    let modifiers: [(CGEventFlags, CGKeyCode)] = [(.maskCommand, 55), (.maskControl, 59), (.maskAlternate, 58), (.maskShift, 56)]
+    let pressed = modifiers.filter { flags.contains($0.0) }
+    var current: CGEventFlags = []
+    func transition(_ code: CGKeyCode, down: Bool) {
+      let event = CGEvent(keyboardEventSource: eventSource, virtualKey: code, keyDown: down)
+      event?.type = .flagsChanged
+      event?.flags = current
+      postEvent(event, pid: pid, foreground: foreground)
+      usleep(12_000)
+    }
+    for (flag, code) in pressed {
+      current.insert(flag)
+      transition(code, down: true)
+    }
+    defer {
+      for (flag, code) in pressed.reversed() {
+        current.remove(flag)
+        transition(code, down: false)
+      }
+    }
+    body()
+  }
+
   private func postKeyEvent(keyCode: CGKeyCode, flags: CGEventFlags, down: Bool, pid: pid_t, foreground: Bool) {
-    let ev = CGEvent(keyboardEventSource: nil, virtualKey: keyCode, keyDown: down)
+    let ev = CGEvent(keyboardEventSource: eventSource, virtualKey: keyCode, keyDown: down)
     ev?.flags = flags
     postEvent(ev, pid: pid, foreground: foreground)
   }
@@ -907,9 +1042,23 @@ final class MacComputerUseEngine: @unchecked Sendable {
   }
 
   private func axChildren(_ el: AXUIElement) -> [AXUIElement]? {
+    let role = axString(el, kAXRoleAttribute) ?? ""
+    var children = axElements(el, kAXChildrenAttribute)
+    if ["AXBrowser", "AXColumn", "AXScrollArea", "AXList", "AXTable", "AXOutline"].contains(role) {
+      children = axElements(el, kAXVisibleChildrenAttribute) + children
+        + axElements(el, "AXVisibleColumns") + axElements(el, "AXVisibleRows")
+        + axElements(el, kAXColumnsAttribute) + axElements(el, kAXRowsAttribute)
+        + axElements(el, "AXContents")
+    }
+    var seen = Set<AXUIElement>()
+    children = (modalChildren(el) + children).filter { seen.insert($0).inserted }
+    return children.isEmpty ? nil : children
+  }
+
+  private func axElements(_ el: AXUIElement, _ attribute: String) -> [AXUIElement] {
     var ref: CFTypeRef?
-    if AXUIElementCopyAttributeValue(el, kAXChildrenAttribute as CFString, &ref) == .success, let arr = ref as? [AXUIElement] { return arr }
-    return nil
+    guard AXUIElementCopyAttributeValue(el, attribute as CFString, &ref) == .success else { return [] }
+    return ref as? [AXUIElement] ?? []
   }
   private func axString(_ el: AXUIElement, _ attr: String) -> String? {
     var ref: CFTypeRef?

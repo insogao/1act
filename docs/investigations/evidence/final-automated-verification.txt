@@ -1,0 +1,40 @@
+
+> 1act@1.0.0 test
+> node --test tests/*.test.mjs && node tests/verify.mjs
+
+✔ App preserves foreground options for drag, scroll and Unicode input (1.432541ms)
+✔ an open socket is not a ready browser extension until its hello arrives (16.618ms)
+✔ large screenshot replies survive WebSocket continuation frames (6.462083ms)
+✔ host discovery follows caller ancestors without selecting an unrelated foreground app (1.136833ms)
+✔ browser completion retains the preview for its completion animation (1.861667ms)
+✔ AX/CG window identity distinguishes maximized windows and refuses ambiguity (3352.079209ms)
+ℹ tests 6
+ℹ suites 0
+ℹ pass 6
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 3445.638084
+Running 1Act end-to-end verification...
+
+  [PASS] Standalone ~/.1act/1Act.app bundle (AppIcon.icns, LSUIElement=false, ext icons, 0600 Unix socket, clean shutdown)
+  [PASS] CLI doctor check (signed 1Act.app bundle com.1act.agent + Chrome profile check)
+  [PASS] PiPStackWindow RPC bridge (show/resize/hide/turnEnded) verified
+  [PASS] macOS Swift Computer Use engine discovered 112 apps
+  [PASS] First-use progressive documentation auto-emitted
+  [PASS] Strict fail-closed Chrome Extension policy (ZERO silent headless fallback)
+  [PASS] Chrome Extension Bridge RPC routing (createTab, markTab, nameSession, focusTab)
+  [PASS] Manual Chrome extension hot-reload (`1act ext-reload` -> reload_extension event)
+  [PASS] Automatic Chrome extension hot-reload (fs.watch -> debounced reload_extension event)
+  [PASS] PiP card click wiring (Chrome -> focusTab; headless IAB -> 200↔400pt size toggle)
+  [PASS] Explicit IAB Browser Use CDP AX tree extraction with numeric element indices
+  [PASS] Persistent CLI REPL variable (`tab`) + batched actions + AX Diffing
+  [PASS] Unchanged AX state reports [No accessibility tree changes]
+  [PASS] Browser screenshot emission -> PNG saved to disk
+  [PASS] js_reset clears JS bindings while keeping open browser tabs alive
+  [PASS] cua.getTab() rebinds existing tab after reset & markDeliverable()
+  [PASS] turn_ended preserves deliverable-marked tabs
+  [PASS] MCP stdio server (initialize 1act-cua-repl v1.0.0, tools/list, persistent js, native image block)
+
+All end-to-end checks passed!

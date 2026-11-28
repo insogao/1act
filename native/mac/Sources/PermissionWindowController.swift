@@ -327,7 +327,7 @@ private final class PermissionCardView: NSView {
         iconView.image = img.withSymbolConfiguration(symCfg) ?? img
       }
       iconView.contentTintColor = .systemTeal
-      statusBadge.stringValue = "已跳过 · 待 AI 安装"
+      statusBadge.stringValue = "提示词已复制 · 待连接"
       statusBadge.textColor = .systemTeal
       if usesBottomActionRow {
         bottomActionRow.isHidden = false
@@ -398,7 +398,7 @@ final class PermissionWindowController: NSObject, NSWindowDelegate {
 
   private var pollTimer: Timer?
   private var bridgeUrl: String = "http://127.0.0.1:18923"
-  private var extensionDir: String = "/Users/gaoshizai/work/codexuse/extension"
+  private var extensionDir: String = Bundle.main.resourceURL?.appendingPathComponent("extension").path ?? ""
   private var socketPath: String = ""
   private var onBeforeRestart: (() -> Void)?
 
@@ -414,6 +414,9 @@ final class PermissionWindowController: NSObject, NSWindowDelegate {
 
   private var screenRecordingPromptAttempted = false
   private var screenOpenedSystemSettings = false
+  private var screenCaptureValidated = false
+  private var screenValidationError: String?
+  private var screenValidationTask: Task<Void, Never>?
 
   private var lastBridgeStatus: ExtensionBridgeStatus = .bridgeUnreachable
   private var bridgeProbeInFlight = false
@@ -491,6 +494,7 @@ final class PermissionWindowController: NSObject, NSWindowDelegate {
     NSApp.activate(ignoringOtherApps: true)
     win.orderFrontRegardless()
     win.makeKeyAndOrderFront(nil)
+    refreshAllStates(forceShowFailures: false, triggerBridgeProbe: false)
   }
 
   private func buildWindow() {
@@ -519,7 +523,7 @@ final class PermissionWindowController: NSObject, NSWindowDelegate {
     titleField.textColor = .labelColor
     titleField.translatesAutoresizingMaskIntoConstraints = false
 
-    let subtitleField = NSTextField(labelWithString: "请按顺序完成以下授权（授权后所有 AI 客户端永久共用）")
+    let subtitleField = NSTextField(wrappingLabelWithString: "请按顺序完成以下授权（系统权限由 1Act 统一使用，可随时在系统设置撤销）")
     subtitleField.font = NSFont.systemFont(ofSize: 11.5, weight: .regular)
     subtitleField.textColor = .secondaryLabelColor
     subtitleField.translatesAutoresizingMaskIntoConstraints = false
@@ -587,8 +591,8 @@ final class PermissionWindowController: NSObject, NSWindowDelegate {
     )
 
     let card2 = PermissionCardView(
-      title: "2. 录屏与系统录音权限（Screen Recording）",
-      description: "允许后台捕获应用单窗口实时缩略图与无遮挡截屏",
+      title: "2. 屏幕录制（Screen Recording）",
+      description: "用于窗口截图和实时预览，不录制音频。系统可能另弹一次屏幕访问确认，请选择允许。",
       pendingActionTitle: "去授权",
       grantedActionTitle: "已授权",
       pendingStatusText: "待授权",
@@ -652,7 +656,7 @@ final class PermissionWindowController: NSObject, NSWindowDelegate {
     restartBtn.bezelStyle = .rounded
     restartBtn.toolTip = "重启 1Act 软件以刷新系统权限（无需重启电脑）"
 
-    let doneBtn = NSButton(title: "完成", target: self, action: #selector(handleDoneButton))
+    let doneBtn = NSButton(title: "关闭", target: self, action: #selector(handleDoneButton))
     doneBtn.bezelStyle = .rounded
     doneBtn.keyEquivalent = "\r"
 
@@ -717,6 +721,10 @@ final class PermissionWindowController: NSObject, NSWindowDelegate {
   private func refreshAllStates(forceShowFailures: Bool, triggerBridgeProbe: Bool) {
     let axGranted = AXIsProcessTrusted()
     let screenGranted = CGPreflightScreenCaptureAccess()
+    if !screenGranted { screenCaptureValidated = false }
+    if screenGranted && !screenCaptureValidated && screenValidationError == nil && screenValidationTask == nil && hasVisibleWindow {
+      validateScreenCapture()
+    }
 
     // Card 1: Accessibility
     if axGranted {
@@ -741,10 +749,14 @@ final class PermissionWindowController: NSObject, NSWindowDelegate {
     }
 
     // Card 2: Screen Recording
-    if screenGranted {
+    if screenGranted && screenCaptureValidated {
       screenInProgress = false
       screenExplicitlyFailed = false
       screenCard?.applyState(.granted)
+    } else if screenGranted, let error = screenValidationError {
+      screenCard?.applyState(.failed("录屏权限已开启，但截图验证未通过：\(error) 点击重试；如刚授权，可重启 1Act。"))
+    } else if screenGranted {
+      screenCard?.applyState(.inProgress(status: "验证截图中…", message: "如系统询问是否允许直接访问屏幕，请选择允许。成功捕获设置窗口后才会标记就绪。"))
     } else if forceShowFailures || screenExplicitlyFailed {
       screenInProgress = false
       screenExplicitlyFailed = true
@@ -764,7 +776,7 @@ final class PermissionWindowController: NSObject, NSWindowDelegate {
 
     // Card 3: Chrome Extension
     applyChromeCardState(status: lastBridgeStatus, forceShowFailure: forceShowFailures)
-    updateProgressBadge(axGranted: axGranted, screenGranted: screenGranted, chromeConnected: lastBridgeStatus == .connected)
+    updateProgressBadge(axGranted: axGranted, screenGranted: screenGranted && screenCaptureValidated, chromeConnected: lastBridgeStatus == .connected)
 
     if triggerBridgeProbe {
       probeExtensionBridge(forceShowFailureOnResult: forceShowFailures, failIfBridgeUnreachable: false)
@@ -784,8 +796,8 @@ final class PermissionWindowController: NSObject, NSWindowDelegate {
     // If user chose Option 1 ("复制提示词 · 让 AI 安装"), NEVER turn Card 3 red (even on "验证全部")!
     if chromeSkippedForAI {
       let msg = chromeCopyCount > 1
-        ? "✓ 已再次复制 AI 安装提示词到剪贴板！直接粘贴发给本地 AI 即可自动安装，此步已跳过。"
-        : "✓ 已复制 AI 安装提示词到剪贴板！直接粘贴发给本地 AI 即可自动安装，此步已跳过。"
+        ? "✓ 已再次复制 AI 安装提示词到剪贴板！粘贴给本地 AI 后可继续安装，连接成功前，浏览器功能仍不可用。"
+        : "✓ 已复制 AI 安装提示词到剪贴板！粘贴给本地 AI 后可继续安装，连接成功前，浏览器功能仍不可用。"
       chromeCard?.applyState(.skippedForAI(message: msg))
       return
     }
@@ -836,12 +848,12 @@ final class PermissionWindowController: NSObject, NSWindowDelegate {
       progressPill.layer?.backgroundColor = NSColor.systemGreen.withAlphaComponent(0.14).cgColor
       progressPill.layer?.borderColor = NSColor.systemGreen.withAlphaComponent(0.55).cgColor
     } else if axGranted && screenGranted && chromeSkippedForAI {
-      progressLabel.stringValue = "已就绪（扩展将由 AI 安装）✓"
-      progressLabel.textColor = .systemGreen
-      progressPill.layer?.backgroundColor = NSColor.systemGreen.withAlphaComponent(0.14).cgColor
-      progressPill.layer?.borderColor = NSColor.systemGreen.withAlphaComponent(0.55).cgColor
+      progressLabel.stringValue = "2 / 3 · 等待扩展连接"
+      progressLabel.textColor = .secondaryLabelColor
+      progressPill.layer?.backgroundColor = NSColor.quaternaryLabelColor.cgColor
+      progressPill.layer?.borderColor = NSColor.separatorColor.cgColor
     } else if chromeSkippedForAI {
-      progressLabel.stringValue = "\(coreReady) / 2 权限已就绪"
+      progressLabel.stringValue = "\(coreReady) / 3 · 等待扩展连接"
       progressLabel.textColor = .systemOrange
       progressPill.layer?.backgroundColor = NSColor.systemOrange.withAlphaComponent(0.12).cgColor
       progressPill.layer?.borderColor = NSColor.systemOrange.withAlphaComponent(0.45).cgColor
@@ -887,7 +899,7 @@ final class PermissionWindowController: NSObject, NSWindowDelegate {
         self.applyChromeCardState(status: status, forceShowFailure: forceShowFailureOnResult)
         self.updateProgressBadge(
           axGranted: AXIsProcessTrusted(),
-          screenGranted: CGPreflightScreenCaptureAccess(),
+          screenGranted: CGPreflightScreenCaptureAccess() && self.screenCaptureValidated,
           chromeConnected: status == .connected
         )
       }
@@ -913,15 +925,14 @@ final class PermissionWindowController: NSObject, NSWindowDelegate {
 
   private func handleRequestScreenRecording() {
     screenExplicitlyFailed = false
+    screenValidationError = nil
+    screenCaptureValidated = false
     let alreadyAttempted = screenRecordingPromptAttempted
     screenRecordingPromptAttempted = true
     screenInProgress = true
 
     // Trigger macOS's native "Allow 1Act to record screen?" prompt directly first!
     let grantedNow = CGRequestScreenCaptureAccess()
-    Task {
-      _ = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
-    }
 
     if grantedNow {
       screenInProgress = false
@@ -940,13 +951,29 @@ final class PermissionWindowController: NSObject, NSWindowDelegate {
     refreshAllStates(forceShowFailures: false, triggerBridgeProbe: false)
   }
 
+  private func validateScreenCapture() {
+    guard screenValidationTask == nil, let window = window else { return }
+    let windowId = CGWindowID(window.windowNumber)
+    screenValidationTask = Task { [weak self] in
+      do {
+        try await WindowStreamCapture.validateAccess(windowId: windowId)
+        self?.screenCaptureValidated = true
+        self?.screenValidationError = nil
+      } catch {
+        self?.screenValidationError = error.localizedDescription
+      }
+      self?.screenValidationTask = nil
+      self?.refreshAllStates(forceShowFailures: false, triggerBridgeProbe: false)
+    }
+  }
+
   private func handleCopyAIPromptAndSkip() {
     let prompt = """
-    请使用已授权的 1Act Computer Use 能力（参考 /Users/gaoshizai/work/codexuse/skills/1act/SKILL.md，CLI 为 /Users/gaoshizai/work/codexuse/bin/1act.mjs）帮我自动安装 1Act Chrome 浏览器扩展：
+    请使用已授权的 1Act Computer Use 能力（CLI 为 1act）在后台帮我安装 1Act Chrome 浏览器扩展。不要切换到前台操作，无法完成时请报告失败：
     1. 打开 Google Chrome 并前往 chrome://extensions
     2. 确认右上角「开发者模式（Developer mode）」已开启
     3. 点击「加载未打包的扩展程序（Load unpacked）」，选择目录：\(extensionDir)
-    4. 安装完成后运行 `/Users/gaoshizai/work/codexuse/bin/1act.mjs doctor` 确认 Chrome Extension 显示 CONNECTED。
+    4. 安装完成后运行 `1act doctor` 确认 Chrome Extension 显示 CONNECTED。
     """
 
     let pb = NSPasteboard.general

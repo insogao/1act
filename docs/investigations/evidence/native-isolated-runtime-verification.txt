@@ -1,0 +1,16 @@
+System: macOS 26.0.1 (25A362)
+Native engine: separate test runtime/socket, HUD disabled; no mutation of production preview state
+Fixture: .regular, LaunchServices open -g
+
+
+> 1act@1.0.0 test:native
+> node tests/native.mjs
+
+[PASS] capture follows the focused window rather than largest unrelated window
+[PASS] Unicode text reaches the selected background app
+[PASS] scroll targets the cached element's window, not the previously selected window
+[PASS] open panel exposes visible directory children
+[PASS] Cmd+Shift+G, paste and Return work in a native open panel
+[PASS] target application never became foreground during any operation
+  Observed 833 valid desktop samples
+[PASS] desktop guard observed a visible host throughout the test

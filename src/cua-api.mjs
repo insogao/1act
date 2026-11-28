@@ -98,11 +98,11 @@ export function createCuaApi({
       async click(target, options) {
         await macClient.click(bundleId, target, options);
       },
-      async drag(from, to) {
-        await macClient.drag(bundleId, from, to);
+      async drag(from, to, options) {
+        await macClient.drag(bundleId, from, to, options);
       },
-      async scroll(target, direction, distance = 1) {
-        await macClient.scroll(bundleId, target, direction, distance);
+      async scroll(target, direction, distance = 1, options) {
+        await macClient.scroll(bundleId, target, direction, distance, options);
       },
       async paste(text, options) {
         await macClient.paste(bundleId, text, options);
@@ -110,11 +110,11 @@ export function createCuaApi({
       async pressKey(key, options) {
         await macClient.pressKey(bundleId, key, options);
       },
-      async typeText(text, elementIndex) {
-        if (elementIndex !== undefined) {
+      async typeText(text, options) {
+        if (options !== undefined && (options === null || typeof options !== "object" || Array.isArray(options))) {
           throw new Error("On macOS, typeText() types at current focus without elementIndex. Use click(idx) or setValue(idx, val) first.");
         }
-        await macClient.typeText(bundleId, text);
+        await macClient.typeText(bundleId, text, options);
       },
       async selectText(elementIndex, text, options) {
         await macClient.selectText(bundleId, elementIndex, text, options);
@@ -234,6 +234,12 @@ export function createCuaApi({
 
   const cua = {
     hud: {
+      async attach({ appId, windowId }) {
+        if (typeof appId !== "string" || !appId || !Number.isInteger(windowId) || windowId <= 0 || windowId > 0xffffffff) {
+          throw new TypeError("hud.attach requires appId and a positive windowId from the app inventory.");
+        }
+        await macClient.request("pip_attach_host", { appId, windowId });
+      },
       async show() {
         await macClient.pipShow();
       },
@@ -245,7 +251,7 @@ export function createCuaApi({
       },
     },
     async turnEnded({ status = "completed", closeUnmarkedTabs = false } = {}) {
-      await browserRuntime.handleTurnEnded({ closeUnmarked: closeUnmarkedTabs });
+      await browserRuntime.handleTurnEnded({ closeUnmarked: closeUnmarkedTabs, status });
       await macClient.turnEnded({ status });
     },
     async rewriteDocumentation() {

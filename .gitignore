@@ -3,6 +3,7 @@ node_modules/
 native/mac/*.app/
 native/mac/.build/
 test-results/
+docs/investigations/private/
 *.log
 .env
 .env.*

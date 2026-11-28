@@ -1,3 +1,5 @@
+> **2026-11-29 更新**：以下为原始交接背景，不是当前验收报告。接手后的证据、失败实验、修复、运行结果和开放问题统一见 [调查档案](docs/investigations/2026-11-29-computer-browser-use.md)。当前已接通真实 Chrome 扩展；不可据旧 18 项模拟/集成测试推断原生体验已经完整复现。
+
 # 1Act 项目交接文档（Handoff for Codex）
 
 > **项目目录**：`/Users/gaoshizai/work/codexuse`

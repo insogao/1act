@@ -1,73 +1,76 @@
-# 1Act (v1.0.0)
+# 1Act
 
-一个轻量、自包含、零闭源依赖的统一 **Computer Use & Browser Use** 运行时，提供热重载 Chrome 扩展、显式隔离 IAB 浏览器与原生 macOS 后台桌面控制能力，让任意支持 CLI 或 MCP 的 AI 客户端都能直接获得丝滑的自动化体验。
+面向 macOS 的 Computer Use / Browser Use 实验运行时：签名的本地原生服务、持久化 JavaScript REPL、CLI、MCP 和连接用户 Chrome 的 MV3 扩展。
 
-## 核心能力与架构
+目前仍是开发版本。目标是全程后台操作与宿主内预览；**尚未达到与 Codex 完全一致的程度**。实现分析及边界见 [源码调查记录](docs/codex-computer-use-analysis.md)；复现命令、证据和开放问题见 [调查档案](docs/investigations/2026-11-29-computer-browser-use.md)。
 
-| 模块 | 核心特性 | 实现位置 |
-|---|---|---|
-| **严格 Fail-Closed Chrome 扩展体验** | 默认直连用户真实 Chrome（绝不静默降级启动无头 `Google Chrome for Testing`）+ 彩色 `chrome.tabGroups`（默认分组 `1Act`）+ 动态 SVG Favicon（暗化原图标叠加黑色指针；后台完成打绿点/黄点）+ 自动静音 + `chrome.debugger` 1.3 不抢焦点 | [extension/](file:///Users/gaoshizai/work/codexuse/extension)（MV3 扩展）+ [src/chrome-extension-bridge.mjs](file:///Users/gaoshizai/work/codexuse/src/chrome-extension-bridge.mjs)（零依赖本地 WebSocket 桥接 `ws://127.0.0.1:18923`） |
-| **扩展热重载调试（Hot-Reload）** | 监听扩展源码变化 + 空闲安全重载（`activeRpcCount === 0` 立即 `chrome.runtime.reload()`，忙碌时延迟到 RPC 归零）+ 500ms 快速重连 | `fs.watch` 递归监听 `extension/`（250ms 防抖）+ `1act ext-reload` 手动触发 + [extension/background.js](file:///Users/gaoshizai/work/codexuse/extension/background.js) |
-| **模拟鼠标物理引擎** | Closed Shadow DOM（`#oneact-agent-overlay-root`, `z-index: 2147483646`）+ 240Hz 弹簧（短距 `<=196px` scoot / 长距 20 候选三次贝塞尔曲线）+ `#339cff` 光晕 + 到达后思考摆动 + 后台未观察零等待跳过 | [src/cursor-physics.mjs](file:///Users/gaoshizai/work/codexuse/src/cursor-physics.mjs) + [extension/content-1act.js](file:///Users/gaoshizai/work/codexuse/extension/content-1act.js) + [ComputerUseCursor.swift](file:///Users/gaoshizai/work/codexuse/native/mac/Sources/ComputerUseCursor.swift) |
-| **原生 macOS 应用、Dock 图标、菜单栏与 PiP 堆叠** | 原生 `1Act.app`（`AppIcon.icns` + Dock 图标常驻 + 菜单栏快捷入口 + 最小化恢复）+ 无框非激活 `NSPanel` 多卡 PiP 堆叠（最多 5 卡、默认 `200 pt`、四角 `14×14 pt` 原生对角线缩放 `[100, 400] pt`、Hover 顶部 `Focus` + `✕ Hide` + 左下磨砂标签胶囊、点击聚焦原窗**不中止 AI**、无头 `iab` 点击切换 `200↔400 pt`） | [Main.swift](file:///Users/gaoshizai/work/codexuse/native/mac/Sources/Main.swift)、[HudOverlay.swift](file:///Users/gaoshizai/work/codexuse/native/mac/Sources/HudOverlay.swift)、[PermissionWindowController.swift](file:///Users/gaoshizai/work/codexuse/native/mac/Sources/PermissionWindowController.swift) |
-| **统一 `cua_repl` 与收尾** | 持久化 JS REPL（`js` / `js_reset` / `turn_ended`）+ AX 增量 Diff + `markDeliverable()` / `markHandoff()` | [src/cua-api.mjs](file:///Users/gaoshizai/work/codexuse/src/cua-api.mjs)、[src/repl-engine.mjs](file:///Users/gaoshizai/work/codexuse/src/repl-engine.mjs)、[src/mcp-server.mjs](file:///Users/gaoshizai/work/codexuse/src/mcp-server.mjs) |
+## 开发与启动
 
----
-
-## 快速开始
-
-### 1. 编译、生成图标、签名并安装 `~/.1act/1Act.app`
 ```bash
-cd /Users/gaoshizai/work/codexuse
-PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 npm install
+npm install
 npm run build
+node bin/1act.mjs setup
+node bin/1act.mjs doctor
 ```
-构建脚本会自动：
-- 从 `assets/icon-source.png` 生成符合 macOS HIG 规范的圆角 squircle `AppIcon.icns` 以及 Chrome 扩展图标 `extension/icons/icon{16,48,128}.png`；
-- 编译原生 Swift 引擎至 `native/mac/1Act.app`；
-- 自动检测本机 `Developer ID Application`（或 `Apple Development`）证书进行签名，并同步安装至 `~/.1act/1Act.app`（通过 macOS LaunchServices 启动并监听 `~/.1act/runtime/mac.sock`，使 TCC 永久将辅助功能与录屏权限归属到 `1Act.app` 自身，跨所有终端与 AI 客户端共用）。
 
-### 2. 一键图形化权限与连接向导（推荐）
+构建脚本生成、签名并安装 `~/.1act/1Act.app`。优先使用本机 Developer ID / Apple Development 证书；未配置证书时使用临时签名。系统权限归属于这个应用，可在系统设置中撤销，签名身份变化可能需要重新授权。
+
+设置向导区分辅助功能权限、实际窗口截图验证和 Chrome 扩展连接。截图验证在设置窗口内运行，避免把首次屏幕访问确认留到任务中。复制扩展安装提示词不代表扩展已经就绪。`doctor` 的录屏项目仅表示系统权限预检；实际截图是否成功，以设置向导和截图调用为准。
+
+Chrome 扩展开发安装：在 `chrome://extensions` 开启 Developer mode，点击 Load unpacked，选择本项目的 `extension/`。连接到本地服务并完成握手后，`doctor` 才显示 CONNECTED。扩展目录支持空闲时热重载。
+
+## 使用
+
 ```bash
-./bin/1act.mjs setup
-```
-弹出原生 macOS 竖排 3 项权限向导窗口（也可直接双击 `~/.1act/1Act.app`、点击 Dock 图标或顶部菜单栏图标打开）：
-1. **辅助功能权限（Accessibility）**：一键触发系统授权并跳转系统设置，未通过时展示醒目红框错误诊断；
-2. **录屏与系统录音权限（Screen Recording）**：首次点击直接触发 macOS 原生录屏授权弹窗，并支持一键「重启 1Act」刷新软件权限（无需重启电脑）；
-3. **Chrome 浏览器扩展（支持热更新）**：一键打开 `chrome://extensions` 并在 Finder 定位 `/Users/gaoshizai/work/codexuse/extension`，每 0.8s 实时探测本地桥接（`127.0.0.1:18923`）连接状态。
-
-也可随时在终端运行 `./bin/1act.mjs doctor` 检查所有权限与扩展状态！
-
-> **严格 Fail-Closed 策略**：默认浏览器为 `"chrome"`。若扩展未安装或未连接，`createBrowserTab("chrome", ...)` / `listTabs({ browser: "chrome" })` / `getTab(..., { browser: "chrome" })` 会直接报错并提示加载扩展，**绝不静默降级启动无头 Chromium**。只有显式传入 `"iab"` 时才使用隔离的 Playwright 托管浏览器。
-
-此时用 `cua.createBrowserTab("chrome", "https://www.bilibili.com", { sessionName: "🔎 B站搜索" })` 即可看到：
-- 不把 Chrome 弹到最前面、不切走你当前 Tab；
-- Chrome 顶部自动生成彩色分组 `🔎 B站搜索`（默认 `1Act`），Tab 图标变成暗化原图标 + 黑色小指针，后台自动静音；
-- 右下角出现无框圆角 `200 pt` PiP 缩略图：
-  - 四角 `14×14 pt` 原生 macOS 对角线缩放光标（`100..400 pt`）；
-  - Hover 时右上角浮现 **Focus window** 与 **Hide (`✕`)** 按钮（带原生 tooltip 和菜单），左下角浮现磨砂胶囊标签（如 `Chrome · 哔哩哔哩`）；
-  - **单击缩略图或 Focus 按钮**直接把该 Chrome 标签页切到眼前，**AI 不中断**，你能亲眼看到 240Hz 蓝色发光模拟鼠标在真页面里丝滑滑动点击！
-
-### 3. 扩展热重载调试
-修改 `/Users/gaoshizai/work/codexuse/extension` 下的任意 `.js`/`.json`/`.css`/`.html` 文件后，daemon 会自动推送 `reload_extension`，扩展在无进行中 RPC 时自动安全调用 `chrome.runtime.reload()` 并于 ~500ms 内重连。也可以随时从终端手动触发：
-```bash
-./bin/1act.mjs ext-reload
+node bin/1act.mjs js 'let app = await cua.getApp("TextEdit");'
+node bin/1act.mjs js 'await app.getAXState();'
+node bin/1act.mjs js 'let tab = await cua.createBrowserTab("chrome", "https://example.com", { sessionName: "🔎 Test" });'
+node bin/1act.mjs js 'await tab.getScreenshot();'
+node bin/1act.mjs turn-ended
 ```
 
-### 4. 显式体验隔离后台浏览器 (`iab`) + PiP 缩略图
-```bash
-./bin/1act.mjs demo
+变量在调用之间保留；`reset` 清空绑定但保留已打开的标签页。默认浏览器 `chrome` 需要真实扩展连接，失败时直接报错。只有显式选择 `iab` 才启动隔离的 Playwright Chromium。
+
+原生输入使用窗口身份、进程投递和 XPC 文件选择器路由；不将目标应用激活到前台，也不会降级成全局 HID 输入。`foreground: true` 会报错。普通文本 paste 使用 Unicode 输入，避免远程文件选择器晚读剪贴板导致插入错误内容。后台输入依赖运行时解析的 macOS 私有接口：不保证所有系统版本、应用或菜单都兼容；目标身份不明确时拒绝操作。
+
+## 预览与宿主
+
+CLI/MCP 会沿调用进程查找真正的 GUI 宿主并自动注册预览；不会把用户碰巧切换过去的其他应用当成宿主。默认不弹出全局置顶窗口，也不在桌面上绘制模拟指针。无法识别宿主时，可从应用列表取得窗口 ID，手动注册：
+
+```javascript
+await cua.hud.attach({ appId: "com.openai.codex", windowId: 123 });
+await cua.hud.show();
 ```
 
-### 5. MCP 接入（Claude Code / Cursor / Antigravity 等）
+这里的 `123` 必须替换成实际宿主窗口 ID。外部适配器跟随宿主，宿主不活跃、隐藏或窗口不可用时隐藏预览。关闭后不会因下次工具调用而重现；支持放大/还原、拖动和角落缩放。任务完成会保留最后画面，显示应用图标和绿色勾选，约 30 秒后消失；取消则立即隐藏。
+
+**外部跟随预览不是嵌入 Codex 的原生视图。** 真正的同进程宿主可以通过 `registerHostWindow` 建立原生父子窗口关系；跨进程嵌入仍需要宿主提供窗口句柄或视图集成。普通 MCP 接入本身不会提供这样的嵌入能力。
+
+## MCP
+
+将命令中的路径替换为本机项目绝对路径：
+
 ```json
 {
   "mcpServers": {
-    "cua_repl": {
+    "1act": {
       "command": "node",
-      "args": ["/Users/gaoshizai/work/codexuse/bin/1act.mjs", "mcp"]
+      "args": ["/absolute/path/to/1act/bin/1act.mjs", "mcp"]
     }
   }
 }
 ```
-MCP 暴露统一的三个工具：`js`、`js_reset`、`turn_ended`（`serverInfo.name = "1act-cua-repl"`）。
+
+暴露 `js`、`js_reset`、`turn_ended`；截图以 MCP 图片内容返回。
+
+## 验证
+
+```bash
+npm test                 # API/连接/窗口身份单元测试 + 原有集成回归
+npm run test:ui          # 原生预览关闭、缩放、宿主归属与隐藏行为
+npm run test:native      # 有权限的真实桌面测试，含原生文件选择器
+```
+
+原生测试通过 LaunchServices 后台启动一个 `.regular` 测试应用，不借用 Codex 原生 Computer Use 的输入能力。独立守卫每约 8 ms 检查窗口层级，目标窗口或其文件选择器覆盖宿主时终止测试；同时记录有效采样和心跳。报告在 `test-results/`，测试不会永久保留自己的窗口或目录。轮询测试不能证明任意时刻、任意应用都绝无闪现；受控测试通过也不能替代真实 Chrome 验收。
+
+[交接文档](HANDOFF_FOR_CODEX.md) 包含旧版本背景；最新结果应以测试输出和开发记录为准。后台输入的公开协议来源见 [第三方声明](THIRD_PARTY_NOTICES.md)。本项目不依赖或分发 Codex 的私有运行时。

@@ -9,6 +9,7 @@ import { getRuntimeDir, getSocketPath } from "../src/daemon.mjs";
 import { CORE_DOCUMENTATION } from "../src/instructions.mjs";
 import { ensureInstalledAppBundle, INSTALLED_APP_DIR } from "../src/mac-client.mjs";
 import { runMcpServer } from "../src/mcp-server.mjs";
+import { callerProcessChain } from "../src/presentation-host.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DAEMON_SCRIPT = path.resolve(__dirname, "../src/daemon.mjs");
@@ -434,7 +435,7 @@ async function main() {
   };
 
   if (shortcuts[cmd]) {
-    const res = await sendDaemonRpc(sockPath, "js", { code: shortcuts[cmd], timeoutMs });
+    const res = await sendDaemonRpc(sockPath, "js", { code: shortcuts[cmd], timeoutMs, callerPids: callerProcessChain() });
     printReplResult(res, { json: jsonFlag });
     return;
   }
@@ -467,7 +468,7 @@ async function main() {
       process.exit(1);
     }
 
-    const res = await sendDaemonRpc(sockPath, "js", { code, timeoutMs }, timeoutMs + 10_000);
+    const res = await sendDaemonRpc(sockPath, "js", { code, timeoutMs, callerPids: callerProcessChain() }, timeoutMs + 10_000);
     printReplResult(res, { json: jsonFlag });
     return;
   }

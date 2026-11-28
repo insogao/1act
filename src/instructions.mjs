@@ -1,3 +1,6 @@
+import { fileURLToPath } from "node:url";
+const extensionDirectory = fileURLToPath(new URL("../extension", import.meta.url));
+
 export const TOOL_JS_DESCRIPTION = `Control native macOS apps or browsers by reading or operating UI via a persistent JavaScript REPL (\`cua\` API).
 
 On the first invocation (or after \`js_reset\`), execute one of the entry points below, optionally assigning its result to a variable. The tool result will include API documentation and, when creating/selecting a tab or selecting an app, its initial UI state.
@@ -16,7 +19,7 @@ Open a URL in your real Chrome browser (\`"chrome"\`, default via 1Act Chrome Ex
 \`\`\`javascript
 let tab = await cua.createBrowserTab("chrome", "https://example.com", { sessionName: "🔎 Task" });
 \`\`\`
-*(Strict fail-closed policy: if \`"chrome"\` fails because the Chrome Extension is not connected, do NOT silently fall back to headless \`"iab"\` — tell the user to load \`/Users/gaoshizai/work/codexuse/extension\` in \`chrome://extensions\`.)*
+*(Strict fail-closed policy: if \`"chrome"\` fails because the Chrome Extension is not connected, do NOT silently fall back to headless \`"iab"\` — tell the user to load \`${extensionDirectory}\` in \`chrome://extensions\`.)*
 
 Bind an existing tab by ID or exact URL:
 \`\`\`javascript
@@ -34,6 +37,9 @@ export const CORE_DOCUMENTATION = `## Computer & Browser Use (\`cua\` API)
 - Batch deterministic actions and the resulting \`getAXState()\` into ONE call to minimize round trips.
 - Prefer element-index actions (\`click(42)\`, \`setValue(42, "...")\`) over coordinate actions (\`click([x, y])\`) whenever an accessibility element is available.
 - \`getAXState()\` returns a token-efficient **diff** from the previous snapshot by default. Pass \`{ disableDiffing: true }\` for a full tree.
+- Native input stays in the background. Foreground fallback is disabled; unsupported or ambiguous targets fail before input.
+- CLI/MCP discovers its GUI caller for host-bound previews. If no GUI caller can be identified, register a host explicitly: \`await cua.hud.attach({ appId, windowId })\` (IDs from app inventory). External attachment follows the host; true embedded hosting requires a native host integration.
+- Native plain-text paste uses routed Unicode input without changing the system clipboard. HTML paste uses and restores the clipboard.
 - Do not add manual \`setTimeout\` waits between actions and \`getAXState()\`; the runtime automatically waits for UI settle.
 
 ### Shared Target API (both \`App\` and \`Tab\`)
@@ -51,7 +57,7 @@ performSecondaryAction(elementIndex: number, action: string): Promise<void>;
 
 ### Native macOS \`App\` Methods
 \`\`\`typescript
-app.typeText(text: string): Promise<void>;
+app.typeText(text: string, options?: { foreground?: false }): Promise<void>;
 app.paste(text: string, options?: { format?: "text"|"md"|"html" }): Promise<void>; // restores clipboard
 app.pressKey(key: string, options?: { durationMs?: number }): Promise<void>; // xdotool syntax: "Return", "super+c", "Up", "KP_0"
 \`\`\`

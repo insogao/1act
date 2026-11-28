@@ -1,0 +1,13 @@
+Run: 2026-11-29 Asia/Singapore
+System: macOS 26.0.1 (25A362)
+Fixture: .regular, launched by LaunchServices open -g, not by Codex native CUA
+Observer: independent CGWindowList sampler, approximately 8 ms
+
+[PASS] capture follows the focused window rather than largest unrelated window
+[PASS] Unicode text reaches the selected background app
+[PASS] scroll targets the cached element's window, not the previously selected window
+[PASS] open panel exposes visible directory children
+[PASS] Cmd+Shift+G, paste and Return work in a native open panel
+[PASS] target application never became foreground during any operation
+  Observed 865 valid desktop samples
+[PASS] desktop guard observed a visible host throughout the test

@@ -266,6 +266,7 @@ function main() {
   fs.mkdirSync(RESOURCES_DIR, { recursive: true });
   writeInfoPlist();
   generateIcons();
+  fs.cpSync(path.join(ROOT, "extension"), path.join(RESOURCES_DIR, "extension"), { recursive: true, force: true });
 
   console.log(`Compiling ${swiftFiles.length} Swift source files into 1Act.app...`);
   execFileSync(

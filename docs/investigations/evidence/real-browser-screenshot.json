@@ -1,0 +1,15 @@
+{
+  "date": "2026-11-29",
+  "source": "1Act CLI -> ChromeExtensionBridge -> own MV3 extension -> chrome.debugger",
+  "page": "https://example.com/",
+  "pngBytes": 199482,
+  "width": 2940,
+  "height": 1670,
+  "checks": [
+    "full AX state includes Example Domain metadata and link",
+    "PNG signature verified",
+    "payload exceeds original fragmented WS regression size"
+  ],
+  "nativeCodexInputUsed": false,
+  "note": "First fresh assertion incorrectly used AX diff and was corrected to request the full state. Wire-frame tracing of the original live timeout was not captured."
+}

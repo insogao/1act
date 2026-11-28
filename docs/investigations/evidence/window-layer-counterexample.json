@@ -1,0 +1,28 @@
+{
+  "date": "2026-11-29",
+  "method": "CGWindowListCopyWindowInfo read-only metadata query",
+  "observed": {
+    "windowNumber": 2471,
+    "ownerPID": 66000,
+    "ownerName": "1Act",
+    "windowLayer": 3,
+    "onscreen": true,
+    "bounds": {
+      "x": 1226,
+      "y": 798,
+      "width": 228,
+      "height": 142
+    }
+  },
+  "codeAtObservation": {
+    "level": "normal",
+    "isFloatingPanel": true
+  },
+  "failingRegression": "Host preview must not retain floating-panel behavior",
+  "correction": "isFloatingPanel=false before setting level=normal",
+  "subsequentChecks": [
+    "UI regression passed",
+    "own preview snapshot succeeded through normal-layer window capture"
+  ],
+  "scope": "Counterexample from one installed runtime, not a universal WindowServer ordering proof."
+}

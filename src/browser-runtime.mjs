@@ -1271,9 +1271,10 @@ export class BrowserRuntime {
    * - Removes Browser Use PiP cards immediately
    * - Optionally closes unmarked temporary tabs when closeUnmarked=true
    */
-  async handleTurnEnded({ closeUnmarked = false } = {}) {
+  async handleTurnEnded({ closeUnmarked = false, status = "completed" } = {}) {
     for (const [tid, tab] of Array.from(this.tabs.entries())) {
-      await this.hudClient?.pipRemove?.(tab.presentationId).catch(() => {});
+      if (status === "completed") await this.hudClient?.pipComplete?.(tab.presentationId).catch(() => {});
+      else await this.hudClient?.pipRemove?.(tab.presentationId).catch(() => {});
       if (closeUnmarked && tab instanceof PlaywrightManagedTab && tab.origin === "agent" && !tab.marked) {
         await tab.close().catch(() => {});
         this.tabs.delete(tid);

@@ -10,6 +10,8 @@ import VideoToolbox
 final class WindowStreamCapture: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
   private var stream: SCStream?
   private var activePid: pid_t?
+  private var activeWindowId: CGWindowID?
+  private var generation = UUID()
   private var activeWindowFrame: CGRect = .zero
   private let queue = DispatchQueue(label: "com.1act.screencapture", qos: .userInteractive)
   private var onFrame: (@Sendable (CGImage, CGRect) -> Void)?
@@ -17,27 +19,49 @@ final class WindowStreamCapture: NSObject, SCStreamOutput, SCStreamDelegate, @un
 
   var currentWindowFrame: CGRect { activeWindowFrame }
 
-  func startStreaming(pid: pid_t, onFrame: @escaping @Sendable (CGImage, CGRect) -> Void) {
-    if activePid == pid && stream != nil {
+  /// Exercise the same capture path as Computer Use while the setup window is visible.
+  /// A TCC preflight alone does not prove that ScreenCaptureKit can deliver a frame.
+  static func validateAccess(windowId: CGWindowID) async throws {
+    guard CGPreflightScreenCaptureAccess() else {
+      throw NSError(domain: "OneActCapture", code: 403, userInfo: [NSLocalizedDescriptionKey: "请先在系统设置中允许 1Act 录制屏幕。"])
+    }
+    let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+    guard let window = content.windows.first(where: { $0.windowID == windowId }) else {
+      throw NSError(domain: "OneActCapture", code: 404, userInfo: [NSLocalizedDescriptionKey: "未找到设置窗口，请保持窗口可见并重试。"])
+    }
+    let configuration = SCStreamConfiguration()
+    configuration.width = 16
+    configuration.height = 16
+    configuration.showsCursor = false
+    configuration.capturesAudio = false
+    _ = try await SCScreenshotManager.captureImage(contentFilter: SCContentFilter(desktopIndependentWindow: window), configuration: configuration)
+  }
+
+  func startStreaming(pid: pid_t, windowId: CGWindowID? = nil, onFrame: @escaping @Sendable (CGImage, CGRect) -> Void) {
+    guard windowId != nil else { stopStreaming(); return }
+    if activePid == pid && activeWindowId == windowId && stream != nil {
       self.onFrame = onFrame
       return
     }
     stopStreaming()
     self.activePid = pid
+    self.activeWindowId = windowId
+    let token = generation
     self.onFrame = onFrame
 
     Task {
-      await self.beginSCStream(pid: pid)
+      await self.beginSCStream(pid: pid, windowId: windowId, token: token)
     }
   }
 
-  private func beginSCStream(pid: pid_t) async {
+  private func beginSCStream(pid: pid_t, windowId: CGWindowID?, token: UUID) async {
     guard CGPreflightScreenCaptureAccess() else { return }
     do {
       let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
       // Pick the largest normal-layer window owned by target pid
       let candidates = content.windows.filter { win in
         win.owningApplication?.processID == pid
+          && (windowId == nil || win.windowID == windowId)
           && win.windowLayer == 0
           && win.frame.width >= 60
           && win.frame.height >= 60
@@ -62,6 +86,10 @@ final class WindowStreamCapture: NSObject, SCStreamOutput, SCStreamDelegate, @un
       let scStream = SCStream(filter: filter, configuration: config, delegate: self)
       try scStream.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)
       try await scStream.startCapture()
+      guard generation == token else {
+        try? await scStream.stopCapture()
+        return
+      }
       self.stream = scStream
     } catch {
       // Gracefully ignore if window cannot be streamed yet
@@ -69,9 +97,11 @@ final class WindowStreamCapture: NSObject, SCStreamOutput, SCStreamDelegate, @un
   }
 
   func stopStreaming() {
+    generation = UUID()
     let old = self.stream
     self.stream = nil
     self.activePid = nil
+    self.activeWindowId = nil
     self.onFrame = nil
     if let old = old {
       Task {
@@ -94,7 +124,8 @@ final class WindowStreamCapture: NSObject, SCStreamOutput, SCStreamDelegate, @un
   }
 
   /// One-shot background window capture using ScreenCaptureKit (works even when window is behind other apps!).
-  static func captureSingleWindowPng(pid: pid_t, outputPath: String) -> String? {
+  static func captureSingleWindowPng(pid: pid_t, windowId: CGWindowID? = nil, outputPath: String) -> String? {
+    guard windowId != nil else { return nil }
     if CGPreflightScreenCaptureAccess() {
       let sem = DispatchSemaphore(value: 0)
       var savedPath: String?
@@ -104,6 +135,7 @@ final class WindowStreamCapture: NSObject, SCStreamOutput, SCStreamDelegate, @un
           let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
           let candidates = content.windows.filter { win in
             win.owningApplication?.processID == pid
+              && (windowId == nil || win.windowID == windowId)
               && win.windowLayer == 0
               && win.frame.width >= 40
               && win.frame.height >= 40
@@ -126,42 +158,13 @@ final class WindowStreamCapture: NSObject, SCStreamOutput, SCStreamDelegate, @un
           savedPath = nil
         }
       }
-      _ = sem.wait(timeout: .now() + 5)
+      _ = sem.wait(timeout: .now() + 15)
       if let p = savedPath {
         return p
       }
     }
 
-    // Fallback to screencapture CLI
-    return fallbackScreencapture(pid: pid, outputPath: outputPath)
-  }
-
-  private static func fallbackScreencapture(pid: pid_t, outputPath: String) -> String? {
-    var winId: Int?
-    if let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] {
-      for w in list {
-        if (w[kCGWindowLayer as String] as? Int) == 0,
-           (w[kCGWindowOwnerPID as String] as? Int) == Int(pid),
-           let id = w[kCGWindowNumber as String] as? Int {
-          winId = id
-          break
-        }
-      }
-    }
-    let proc = Process()
-    proc.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
-    proc.arguments = winId != nil ? ["-x", "-o", "-l", "\(winId!)", outputPath] : ["-x", outputPath]
-    proc.standardOutput = Pipe()
-    proc.standardError = Pipe()
-    do {
-      try proc.run()
-      proc.waitUntilExit()
-      if proc.terminationStatus == 0 && FileManager.default.fileExists(atPath: outputPath) {
-        return outputPath
-      }
-    } catch {
-      return nil
-    }
+    // Never silently capture another window or the entire desktop.
     return nil
   }
 }

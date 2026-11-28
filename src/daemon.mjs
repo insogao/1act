@@ -111,6 +111,7 @@ export async function startDaemon({ runtimeDir = getRuntimeDir() } = {}) {
                 break;
               case "js":
                 await macClient.clearCancelled();
+                if (Array.isArray(req.params?.callerPids)) await macClient.autoAttachHost(req.params.callerPids);
                 result = await repl.evalJs(String(req.params?.code ?? ""), {
                   timeoutMs: req.params?.timeoutMs ?? 120_000,
                 });
@@ -119,7 +120,7 @@ export async function startDaemon({ runtimeDir = getRuntimeDir() } = {}) {
                 result = repl.reset();
                 break;
               case "turn_ended":
-                await browserRuntime.handleTurnEnded({ closeUnmarked: Boolean(req.params?.closeUnmarkedTabs) });
+                await browserRuntime.handleTurnEnded({ closeUnmarked: Boolean(req.params?.closeUnmarkedTabs), status: req.params?.status || "completed" });
                 await macClient.turnEnded({ status: req.params?.status || "completed" });
                 result = { ok: true };
                 break;

@@ -1,0 +1,17 @@
+{
+  "presentations": [
+    {
+      "mode": "chrome",
+      "completed": false,
+      "id": "browser:chrome-tab-482726503"
+    }
+  ],
+  "hiddenByUser": false,
+  "windowId": 2478,
+  "hostPID": 1235,
+  "pid": 66746,
+  "visible": true,
+  "hostWindowId": 232,
+  "hosting": "external-following",
+  "observedAtUTC": "2026-11-28T16:35:58.675659+00:00"
+}

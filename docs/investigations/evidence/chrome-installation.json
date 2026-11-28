@@ -1,0 +1,22 @@
+{
+  "date": "2026-11-29",
+  "timezone": "Asia/Singapore",
+  "action": "1Act native AX Select in previously open extension folder picker",
+  "extensionId": "ajibmbjhhldkmjjdpghnijcjmappgaoi",
+  "extensionVersion": "1.0.0",
+  "doctorResult": {
+    "chromeExtension": "CONNECTED",
+    "chromeProfileExtension": "INSTALLED",
+    "accessibility": "GRANTED",
+    "screenRecordingPreflight": "GRANTED"
+  },
+  "desktopObserver": {
+    "hostPID": 1235,
+    "missingSamples": 0,
+    "samples": 193,
+    "targetPID": 935,
+    "updatedAt": 1795882274.873858,
+    "validSamples": 193
+  },
+  "scope": "Confirms completion from existing open dialog; not a clean-profile bootstrap from zero."
+}

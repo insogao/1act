@@ -17,6 +17,7 @@ final class PIPStackCard {
   var mode: String // "chrome" | "iab" | "browser" | "app"
   var title: String
   var pid: pid_t?
+  var windowId: CGWindowID?
   var appIcon: NSImage?
   var aspectRatio: CGFloat = 16.0 / 10.0
   var completed: Bool = false
@@ -29,6 +30,7 @@ final class PIPStackCard {
   let scrimLayer = CALayer()
   let completionIconLayer = CALayer()
   let checkmarkLayer = CAShapeLayer()
+  let completionBadgeLayer = CAShapeLayer()
 
   var lastNormCursor: CGPoint?
 
@@ -107,14 +109,18 @@ final class PIPStackCard {
     completionIconLayer.opacity = 0
     containerLayer.addSublayer(completionIconLayer)
 
+    completionBadgeLayer.path = CGPath(ellipseIn: CGRect(x: -12, y: -12, width: 24, height: 24), transform: nil)
+    completionBadgeLayer.fillColor = NSColor.systemGreen.cgColor
+    completionBadgeLayer.opacity = 0
+    containerLayer.addSublayer(completionBadgeLayer)
     let check = CGMutablePath()
-    check.move(to: CGPoint(x: -10, y: 0))
-    check.addLine(to: CGPoint(x: -3, y: -7))
-    check.addLine(to: CGPoint(x: 11, y: 8))
+    check.move(to: CGPoint(x: -5, y: 0))
+    check.addLine(to: CGPoint(x: -1, y: -4))
+    check.addLine(to: CGPoint(x: 6, y: 5))
     checkmarkLayer.path = check
     checkmarkLayer.strokeColor = NSColor.white.cgColor
     checkmarkLayer.fillColor = NSColor.clear.cgColor
-    checkmarkLayer.lineWidth = 3.2
+    checkmarkLayer.lineWidth = 2.2
     checkmarkLayer.lineCap = .round
     checkmarkLayer.lineJoin = .round
     checkmarkLayer.opacity = 0
@@ -127,7 +133,9 @@ final class PIPStackCard {
     imageLayer.frame = CGRect(origin: .zero, size: size)
     scrimLayer.frame = CGRect(origin: .zero, size: size)
     completionIconLayer.frame = CGRect(x: (size.width - 42) / 2, y: (size.height - 42) / 2, width: 42, height: 42)
-    checkmarkLayer.position = CGPoint(x: size.width / 2, y: size.height / 2)
+    let badgePoint = CGPoint(x: size.width / 2 + 21, y: size.height / 2 - 17)
+    completionBadgeLayer.position = badgePoint
+    checkmarkLayer.position = badgePoint
     if let norm = lastNormCursor {
       let pt = CGPoint(x: norm.x * size.width, y: (1.0 - norm.y) * size.height)
       cursorLayer.position = pt
@@ -187,6 +195,7 @@ final class PIPStackCard {
 
   func showCompletionEffect(onExpire: @escaping () -> Void) {
     completed = true
+    completionBadgeLayer.opacity = 1
     expireWorkItem?.cancel()
 
     CATransaction.begin()
@@ -215,12 +224,7 @@ final class PIPStackCard {
 
       DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
         guard let self = self, self.completed else { return }
-        let dim = CABasicAnimation(keyPath: "opacity")
-        dim.fromValue = 1.0
-        dim.toValue = 0.25
-        dim.duration = 0.25
-        self.completionIconLayer.add(dim, forKey: "dim")
-        self.completionIconLayer.opacity = 0.25
+        self.completionIconLayer.opacity = 1.0
         self.checkmarkLayer.opacity = 1.0
       }
     } else {
@@ -334,16 +338,22 @@ final class PIPStackContentView: NSView {
   private let topHoverBarLayer = CAGradientLayer()
   private let bottomHoverBarLayer = CAGradientLayer()
   private lazy var focusButton = PIPHoverButton(
-    symbolName: "arrow.up.left.and.arrow.down.right",
+    symbolName: "arrow.up.forward.app",
     tooltipText: "Focus window",
     target: self,
     action: #selector(handleFocusButtonClicked)
   )
   private lazy var hideButton = PIPHoverButton(
     symbolName: "xmark",
-    tooltipText: "Hide",
+    tooltipText: "Hide preview",
     target: self,
     action: #selector(handleHideButtonClicked)
+  )
+  private lazy var zoomButton = PIPHoverButton(
+    symbolName: "arrow.up.left.and.arrow.down.right",
+    tooltipText: "Enlarge preview",
+    target: self,
+    action: #selector(handleZoomButtonClicked)
   )
   private let targetBadgeView = PIPTargetBadgeView(frame: .zero)
 
@@ -455,11 +465,14 @@ final class PIPStackContentView: NSView {
     focusButton.isHidden = true
     hideButton.alphaValue = 0
     hideButton.isHidden = true
+    zoomButton.alphaValue = 0
+    zoomButton.isHidden = true
     targetBadgeView.alphaValue = 0
     targetBadgeView.isHidden = true
 
     addSubview(focusButton)
     addSubview(hideButton)
+    addSubview(zoomButton)
     addSubview(targetBadgeView)
   }
 
@@ -486,6 +499,8 @@ final class PIPStackContentView: NSView {
     // Two 22x22 pt buttons at top-right of lead card (8pt inset so the outer top-right corner rim stays easy to resize!)
     hideButton.frame = NSRect(x: leadRect.maxX - 30, y: leadRect.maxY - 30, width: 22, height: 22)
     focusButton.frame = NSRect(x: leadRect.maxX - 56, y: leadRect.maxY - 30, width: 22, height: 22)
+    zoomButton.frame = NSRect(x: leadRect.maxX - 82, y: leadRect.maxY - 30, width: 22, height: 22)
+    zoomButton.toolTip = (controller?.maxDisplaySize ?? 200) < 300 ? "Enlarge preview" : "Reduce preview"
 
     // Bottom-left frosted pill badge showing target ("Chrome · <title>" / "App · <title>")
     let maxBadgeW = max(44.0, leadRect.width - 16.0)
@@ -495,6 +510,7 @@ final class PIPStackContentView: NSView {
     // Keep hover views above all CALayer cards
     focusButton.layer?.zPosition = 960
     hideButton.layer?.zPosition = 960
+    zoomButton.layer?.zPosition = 960
     targetBadgeView.layer?.zPosition = 950
   }
 
@@ -511,6 +527,7 @@ final class PIPStackContentView: NSView {
     if visible {
       focusButton.isHidden = false
       hideButton.isHidden = false
+      zoomButton.isHidden = false
       targetBadgeView.isHidden = false
     }
 
@@ -518,12 +535,14 @@ final class PIPStackContentView: NSView {
       ctx.duration = 0.16
       focusButton.animator().alphaValue = visible ? 1.0 : 0.0
       hideButton.animator().alphaValue = visible ? 1.0 : 0.0
+      zoomButton.animator().alphaValue = visible ? 1.0 : 0.0
       targetBadgeView.animator().alphaValue = visible ? 1.0 : 0.0
     }, completionHandler: { [weak self] in
       DispatchQueue.main.async {
         guard let self = self, !self.controlsVisible else { return }
         self.focusButton.isHidden = true
         self.hideButton.isHidden = true
+        self.zoomButton.isHidden = true
         self.targetBadgeView.isHidden = true
       }
     })
@@ -534,13 +553,20 @@ final class PIPStackContentView: NSView {
   }
 
   @objc private func handleHideButtonClicked() {
-    let anchor = NSPoint(x: hideButton.frame.minX, y: hideButton.frame.minY)
-    controller?.showHideMenu(anchorPoint: anchor, inView: self)
+    controller?.hideForCurrentSession()
+  }
+
+  @objc private func handleZoomButtonClicked() {
+    controller?.toggleDisplaySize()
+  }
+
+  override func rightMouseDown(with event: NSEvent) {
+    controller?.showHideMenu(anchorPoint: convert(event.locationInWindow, from: nil), inView: self)
   }
 
   private func isOverHoverButton(at pt: CGPoint) -> Bool {
     guard controlsVisible else { return false }
-    return hideButton.frame.contains(pt) || focusButton.frame.contains(pt)
+    return hideButton.frame.contains(pt) || focusButton.frame.contains(pt) || zoomButton.frame.contains(pt)
   }
 
   /// Four invisible 14x14 pt corner resize rects on the lead card (exact sky.node constant!)
@@ -624,6 +650,7 @@ final class PIPStackContentView: NSView {
       interaction = .drag(startScreen: startScreen, startOrigin: startOrigin, hitCardId: hitCardId, moved: moved)
       if moved, let win = window {
         win.setFrameOrigin(NSPoint(x: startOrigin.x + dx, y: startOrigin.y + dy))
+        controller?.previewWasDragged(to: win.frame.origin)
       }
     }
   }
@@ -665,6 +692,13 @@ final class PIPStackController: NSObject {
   private var cardsById: [String: PIPStackCard] = [:]
   private var presentationOrder: [String] = [] // index 0 = lead/front card
   private var captureByPresentationId: [String: WindowStreamCapture] = [:]
+  private weak var hostWindow: NSWindow?
+  private var externalHost: (pid: pid_t, windowId: CGWindowID)?
+  private var explicitExternalHost = false
+  private var hostTimer: Timer?
+  private var hostObserver: NSObjectProtocol?
+  private var hostBaseOrigin: NSPoint?
+  private var userHostOffset = NSPoint.zero
 
   private var globalEscMonitor: Any?
   private var localEscMonitor: Any?
@@ -694,7 +728,100 @@ final class PIPStackController: NSObject {
 
   // MARK: Public API
 
-  func upsertPresentation(presentationId: String, mode: String, title: String, base64: String? = nil, pid: pid_t? = nil) {
+  func diagnosticState() -> [String: Any] {
+    [
+      "visible": panel?.isVisible ?? false,
+      "windowId": panel.map { Int($0.windowNumber) } ?? 0,
+      "pid": Int(ProcessInfo.processInfo.processIdentifier),
+      "hosting": hostWindow != nil ? "owned-child" : (externalHost != nil ? "external-following" : "unregistered"),
+      "hostSelection": hostWindow != nil || explicitExternalHost ? "explicit" : "automatic",
+      "hostPID": externalHost.map { Int($0.pid) } ?? Int(ProcessInfo.processInfo.processIdentifier),
+      "hostWindowId": externalHost.map { Int($0.windowId) } ?? hostWindow?.windowNumber ?? 0,
+      "hiddenByUser": hiddenByUser,
+      "presentations": presentationOrder.compactMap { id -> [String: Any]? in
+        guard let card = cardsById[id] else { return nil }
+        return ["id": id, "mode": card.mode, "completed": card.completed]
+      }
+    ]
+  }
+
+  func autoAttachHost(candidatePids: [pid_t]) -> Bool {
+    guard hostWindow == nil, !explicitExternalHost else { return true }
+    guard let caller = candidatePids.compactMap({ NSRunningApplication(processIdentifier: $0) }).first(where: {
+      $0.activationPolicy == .regular && $0.bundleIdentifier != Bundle.main.bundleIdentifier
+    }), let appId = caller.bundleIdentifier,
+    let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]],
+    let info = windows.first(where: {
+      guard ($0[kCGWindowOwnerPID as String] as? Int32) == caller.processIdentifier,
+            ($0[kCGWindowLayer as String] as? Int) == 0,
+            let bounds = $0[kCGWindowBounds as String] as? [String: Any],
+            let rect = CGRect(dictionaryRepresentation: bounds as CFDictionary) else { return false }
+      return rect.width >= 300 && rect.height >= 200
+    }), let id = info[kCGWindowNumber as String] as? UInt32 else { return false }
+    if let current = externalHost, current.pid == caller.processIdentifier, current.windowId == id { return true }
+    do { try attachExternalHost(appId: appId, windowId: id, automatic: true); return true }
+    catch { return false }
+  }
+
+  /// Same-process host integration: a real child window, owned by its host's window group.
+  func registerHostWindow(_ host: NSWindow) {
+    ensurePanel()
+    if let panel = panel { hostWindow?.removeChildWindow(panel); host.addChildWindow(panel, ordered: .above) }
+    hostWindow = host
+    externalHost = nil
+    userHostOffset = .zero
+    showPanelIfNeeded()
+  }
+
+  /// External hosts cannot expose an embedded view through MCP alone. This explicit
+  /// adapter follows the selected host window and is hidden immediately on deactivation.
+  func attachExternalHost(appId: String, windowId: CGWindowID, automatic: Bool = false) throws {
+    guard let app = NSWorkspace.shared.runningApplications.first(where: { $0.bundleIdentifier == appId }),
+          let info = (CGWindowListCopyWindowInfo([.optionAll], kCGNullWindowID) as? [[String: Any]])?.first(where: {
+            ($0[kCGWindowNumber as String] as? UInt32) == windowId && ($0[kCGWindowOwnerPID as String] as? Int32) == app.processIdentifier
+          }), (info[kCGWindowLayer as String] as? Int) == 0 else {
+      throw NSError(domain: "OneActHost", code: 404, userInfo: [NSLocalizedDescriptionKey: "Host window does not belong to the specified running app."])
+    }
+    if let panel = panel { hostWindow?.removeChildWindow(panel) }
+    hostWindow = nil
+    externalHost = (app.processIdentifier, windowId)
+    explicitExternalHost = !automatic
+    userHostOffset = .zero
+    if hostObserver == nil {
+      hostObserver = NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main) { [weak self] _ in
+        MainActor.assumeIsolated { self?.refreshHostVisibility() }
+      }
+    }
+    hostTimer?.invalidate()
+    hostTimer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in
+      MainActor.assumeIsolated { self?.refreshHostVisibility() }
+    }
+    refreshHostVisibility()
+  }
+
+  private func refreshHostVisibility() {
+    guard let host = externalHost, let panel = panel else { return }
+    guard !hiddenByUser, !alwaysHide, !presentationOrder.isEmpty,
+          NSWorkspace.shared.frontmostApplication?.processIdentifier == host.pid,
+          let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]],
+          let firstHost = windows.first(where: { ($0[kCGWindowOwnerPID as String] as? Int32) == host.pid && ($0[kCGWindowLayer as String] as? Int) == 0 }),
+          (firstHost[kCGWindowNumber as String] as? UInt32) == host.windowId,
+          let bounds = firstHost[kCGWindowBounds as String] as? [String: Any],
+          let frame = CGRect(dictionaryRepresentation: bounds as CFDictionary) else {
+      panel.orderOut(nil)
+      return
+    }
+    let primaryHeight = NSScreen.screens.first?.frame.height ?? 0
+    hostBaseOrigin = NSPoint(x: frame.maxX - panel.frame.width - 16, y: primaryHeight - frame.maxY + 16)
+    if let base = hostBaseOrigin { panel.setFrameOrigin(NSPoint(x: base.x + userHostOffset.x, y: base.y + userHostOffset.y)) }
+    panel.order(.above, relativeTo: Int(host.windowId))
+  }
+
+  func previewWasDragged(to origin: NSPoint) {
+    if let base = hostBaseOrigin { userHostOffset = NSPoint(x: origin.x - base.x, y: origin.y - base.y) }
+  }
+
+  func upsertPresentation(presentationId: String, mode: String, title: String, base64: String? = nil, pid: pid_t? = nil, windowId: CGWindowID? = nil) {
     // CRITICAL: Never re-open if user clicked Hide!
     if alwaysHide { return }
 
@@ -709,10 +836,12 @@ final class PIPStackController: NSObject {
         card.scrimLayer.opacity = 0
         card.completionIconLayer.opacity = 0
         card.checkmarkLayer.opacity = 0
+        card.completionBadgeLayer.opacity = 0
       }
       promoteToLead(presentationId)
     } else {
       let icon = pid.flatMap { NSRunningApplication(processIdentifier: $0)?.icon }
+        ?? (mode == "chrome" ? NSWorkspace.shared.runningApplications.first(where: { $0.bundleIdentifier == "com.google.Chrome" })?.icon : nil)
       card = PIPStackCard(presentationId: presentationId, mode: mode, title: title, pid: pid, appIcon: icon)
       cardsById[presentationId] = card
       presentationOrder.insert(presentationId, at: 0)
@@ -732,7 +861,9 @@ final class PIPStackController: NSObject {
     }
 
     if mode == "app", let targetPid = pid {
-      startAppStreamIfNeeded(presentationId: presentationId, pid: targetPid)
+      if card.windowId != windowId { stopAppStream(presentationId: presentationId) }
+      card.windowId = windowId
+      startAppStreamIfNeeded(presentationId: presentationId, pid: targetPid, windowId: windowId)
     }
 
     layoutStack()
@@ -867,11 +998,11 @@ final class PIPStackController: NSObject {
     presentationOrder.insert(id, at: 0)
   }
 
-  private func startAppStreamIfNeeded(presentationId: String, pid: pid_t) {
+  private func startAppStreamIfNeeded(presentationId: String, pid: pid_t, windowId: CGWindowID?) {
     if captureByPresentationId[presentationId] != nil { return }
     let cap = WindowStreamCapture()
     captureByPresentationId[presentationId] = cap
-    cap.startStreaming(pid: pid) { [weak self] cgImage, _ in
+    cap.startStreaming(pid: pid, windowId: windowId) { [weak self] cgImage, _ in
       DispatchQueue.main.async {
         guard let self = self, let card = self.cardsById[presentationId], !card.completed else { return }
         card.updateImage(cgImage)
@@ -902,15 +1033,15 @@ final class PIPStackController: NSObject {
       backing: .buffered,
       defer: false
     )
-    p.level = .floating
-    p.isFloatingPanel = true
+    p.isFloatingPanel = false
+    p.level = .normal
     p.hidesOnDeactivate = false
     p.becomesKeyOnlyIfNeeded = true
     p.isOpaque = false
     p.backgroundColor = .clear
     p.hasShadow = false
     p.acceptsMouseMovedEvents = true
-    p.collectionBehavior = [.transient, .fullScreenAuxiliary, .canJoinAllSpaces]
+    p.collectionBehavior = [.transient, .fullScreenAuxiliary]
 
     let cv = PIPStackContentView(frame: NSRect(x: 0, y: 0, width: 228, height: 158))
     cv.controller = self
@@ -975,9 +1106,18 @@ final class PIPStackController: NSObject {
 
   private func showPanelIfNeeded() {
     ensurePanel()
-    if panel?.isVisible != true {
-      positionBottomRight()
-      panel?.orderFrontRegardless()
+    guard !hiddenByUser, !alwaysHide else { return }
+    if let host = hostWindow, host.isVisible, let panel = panel {
+      let rect = host.contentLayoutRect
+      let origin = host.convertPoint(toScreen: NSPoint(x: rect.maxX - panel.frame.width - 16, y: rect.minY + 16))
+      hostBaseOrigin = origin
+      panel.setFrameOrigin(NSPoint(x: origin.x + userHostOffset.x, y: origin.y + userHostOffset.y))
+      panel.order(.above, relativeTo: host.windowNumber)
+    } else if externalHost != nil {
+      refreshHostVisibility()
+    } else {
+      // No registered host means no desktop-global overlay.
+      panel?.orderOut(nil)
     }
     installEscMonitors()
   }

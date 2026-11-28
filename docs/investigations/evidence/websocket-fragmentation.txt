@@ -1,0 +1,9 @@
+2026-11-29 Asia/Singapore
+
+Reproduction: node --test tests/bridge-readiness.test.mjs
+Large screenshot replies survive WebSocket continuation frames
+Before patch: Chrome extension RPC "captureScreenshot" timed out after 300ms
+After patch: both bridge-readiness tests passed
+Payload: 12000 repetitions of "image-data", fragmented into 16000-byte text and continuation frames.
+
+This confirms a protocol bug and its synthetic regression fix. It does not yet prove that the real Chrome screenshot timeout was caused solely by fragmentation. Real screenshot must be repeated against a restarted daemon using the patched bridge.

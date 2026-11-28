@@ -179,7 +179,7 @@ final class OneActAppDelegate: NSObject, NSApplicationDelegate {
     let bundlePath = Bundle.main.bundlePath
     let sock = config.socketPath
     let bridge = config.bridgeUrl ?? "http://127.0.0.1:18923"
-    let extDir = config.extensionDir ?? "/Users/gaoshizai/work/codexuse/extension"
+    let extDir = config.extensionDir ?? Bundle.main.resourceURL?.appendingPathComponent("extension").path ?? ""
 
     socketServer?.stop()
 
@@ -250,7 +250,8 @@ final class OneActAppDelegate: NSObject, NSApplicationDelegate {
     pipStack.onFocusPresentation = { [weak self] presentationId in
       guard let self = self else { return }
       if presentationId.hasPrefix("app:") {
-        self.engine.focusPresentation(presentationId: presentationId)
+        let engine = self.engine
+        self.rpcQueue.async { engine.focusPresentation(presentationId: presentationId) }
       }
       self.broadcastEvent("pip_focus", data: ["presentationId": presentationId])
     }
@@ -278,12 +279,6 @@ final class OneActAppDelegate: NSObject, NSApplicationDelegate {
       openPermissionWizard()
     }
     return true
-  }
-
-  func applicationDidBecomeActive(_ notification: Notification) {
-    if !config.useStdio && !permissionWizard.hasVisibleWindow {
-      openPermissionWizard()
-    }
   }
 
   func applicationWillTerminate(_ notification: Notification) {
@@ -406,6 +401,37 @@ final class OneActAppDelegate: NSObject, NSApplicationDelegate {
         guard let self = self else { return }
         let pipStack = self.pipStack
         switch req.method {
+        case "pip_state":
+          let state = pipStack.diagnosticState()
+          if let path = p.str("screenshotPath"), state["visible"] as? Bool == true,
+             let id = state["windowId"] as? Int, id > 0 {
+            DispatchQueue.global(qos: .userInitiated).async {
+              var result = state
+              if let image = WindowStreamCapture.captureSingleWindowPng(pid: ProcessInfo.processInfo.processIdentifier, windowId: UInt32(id), outputPath: path) {
+                result["screenshotPath"] = image
+              }
+              respond(RpcResponse(id: req.id, result: AnyCodable(result), error: nil))
+            }
+          } else {
+            respond(RpcResponse(id: req.id, result: AnyCodable(state), error: nil))
+          }
+          return
+        case "pip_auto_attach_host":
+          let pids = (p["candidatePids"]?.value as? [Int] ?? []).compactMap { Int32(exactly: $0) }
+          let attached = pipStack.autoAttachHost(candidatePids: pids)
+          respond(RpcResponse(id: req.id, result: AnyCodable(["attached": attached]), error: nil))
+          return
+        case "pip_attach_host":
+          do {
+            guard let appId = p.str("appId"), let windowId = p.int("windowId"), windowId > 0,
+                  let nativeId = UInt32(exactly: windowId) else {
+              throw NSError(domain: "OneActHost", code: 400, userInfo: [NSLocalizedDescriptionKey: "attach requires appId and a positive windowId."])
+            }
+            try pipStack.attachExternalHost(appId: appId, windowId: nativeId)
+          } catch {
+            respond(RpcResponse(id: req.id, result: nil, error: RpcError(code: "HOST_ERROR", message: error.localizedDescription)))
+            return
+          }
         case "pip_upsert":
           pipStack.upsertPresentation(
             presentationId: p.str("presentationId") ?? "default",
@@ -448,7 +474,6 @@ final class OneActAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     let engine = self.engine
-    let pipStack = self.pipStack
     let activeSocket = self.config.useStdio ? "" : self.config.socketPath
 
     rpcQueue.async {
@@ -465,7 +490,6 @@ final class OneActAppDelegate: NSObject, NSApplicationDelegate {
           ]
         case "clear_cancelled":
           engine.clearCancelled()
-          DispatchQueue.main.async { pipStack.resetSessionVisibility() }
           out = ["ok": true]
         case "turn_ended":
           engine.handleTurnEnded(status: p.str("status") ?? "completed")

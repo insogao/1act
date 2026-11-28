@@ -4,6 +4,7 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
+import { callerProcessChain } from "./presentation-host.mjs";
 import { fileURLToPath } from "node:url";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -409,6 +410,11 @@ export class MacComputerUseClient {
     if (!this.hudEnabled || !presentationId) return;
     if (!this.isConnected) return;
     await this.request("pip_complete", { presentationId }, { timeoutMs: 2000 }).catch(() => {});
+  }
+
+  async autoAttachHost(candidatePids = callerProcessChain()) {
+    if (!this.hudEnabled || !candidatePids.length) return false;
+    return this.request("pip_auto_attach_host", { candidatePids }, { timeoutMs: 3000 }).catch(() => false);
   }
 
   async pipShow() {

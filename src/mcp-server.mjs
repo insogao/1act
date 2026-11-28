@@ -152,7 +152,7 @@ export async function runMcpServer() {
             const args = req.params?.arguments || {};
 
             if (toolName === "turn_ended") {
-              await browserRuntime.handleTurnEnded({ closeUnmarked: Boolean(args.close_unmarked_tabs) });
+              await browserRuntime.handleTurnEnded({ closeUnmarked: Boolean(args.close_unmarked_tabs), status: args.status || "completed" });
               await macClient.turnEnded({ status: args.status || "completed" });
               send({
                 jsonrpc: "2.0",
@@ -177,6 +177,7 @@ export async function runMcpServer() {
 
             if (toolName === "js") {
               await macClient.clearCancelled();
+              await macClient.autoAttachHost();
               const res = await repl.evalJs(String(args.code ?? ""), {
                 timeoutMs: Number(args.timeout_ms || 120_000),
               });

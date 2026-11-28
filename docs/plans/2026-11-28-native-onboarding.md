@@ -2,9 +2,11 @@
 
 **Goal:** Install the real Chrome extension using 1Act's own macOS controls and make onboarding reflect verified capabilities.
 
-**Architecture:** Keep the existing signed macOS app, Unix socket, persistent REPL and Chrome extension bridge. Associate AX elements with their actual windows, prefer modal/focused windows, and preserve explicit foreground input through every API layer. Treat capture permission, successful capture, and browser connection as distinct states.
+**Architecture:** Keep the existing signed macOS app, Unix socket, persistent REPL and Chrome extension bridge. Associate AX elements with their actual windows, prefer modal/focused windows, and use process-local background input without activation or global HID fallback. Treat capture permission, successful capture, and browser connection as distinct states.
 
 **Tech stack:** Swift/AppKit, Accessibility, CoreGraphics, ScreenCaptureKit, Node.js ESM, MV3.
+
+> Revised after the user clarified the requirement: all ordinary actions remain in the background. Earlier ideas to focus an app for recovery are superseded. Evidence and remaining work are tracked in `docs/investigations/2026-11-29-computer-browser-use.md`.
 
 ## 1. Establish a baseline
 - Initialize Git with the user-provided remote; exclude dependencies and generated app bundles.
@@ -13,15 +15,15 @@
 
 ## 2. Reproduce native failures before fixing
 - Add `tests/api-options.test.mjs` for foreground option propagation through `src/cua-api.mjs`.
-- Add `tests/fixtures/NativeFixture.swift` and `tests/native.mjs`: two windows, a file picker, foreground chord, Unicode path entry, directory contents and matching screenshot.
+- Add `tests/fixtures/NativeFixture.swift` and `tests/native.mjs`: two windows, a file picker, background chord, Unicode path entry, directory contents and matching screenshot.
 - Run against current signed engine; retain observed failures as regression evidence.
 
 ## 3. Fix native targeting and input
 - `native/mac/Sources/MacEngine.swift`: filter auxiliary windows, prioritize sheets and focused windows, cache owning AX window, resolve CG window by frame without private APIs.
-- Raise the selected window before foreground input; do not tag HID events with background window IDs. Confirm activation before global keyboard input.
+- Use process-local synthetic focus and exact input owners, including XPC-hosted panels. Never raise/activate an app or send global keyboard input as a fallback.
 - Deliver modifier transitions in order and release them on exit; use a dedicated CGEventSource. Preserve clipboard changes made by the user during paste.
 - Traverse visible AX columns/rows with deduplication and a real visit budget; prioritize sheets before unrelated web content.
-- Forward foreground options through `src/cua-api.mjs`; document signatures.
+- Preserve API option propagation and explicitly reject foreground fallback; document signatures.
 
 ## 4. Make captures and setup truthful
 - `ScreenCapture.swift` / `HudOverlay.swift`: capture and stream the same selected window as AX and input; fail explicitly rather than falling back to an unrelated full-screen capture.
