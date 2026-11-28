@@ -1038,7 +1038,21 @@ export class BrowserRuntime {
     );
   }
 
-  assertChromeExtensionConnected() {
+  /**
+   * Fail closed when the extension is missing, but give an installed extension time to reconnect:
+   * Chrome suspends its idle MV3 worker and only wakes it on the keepalive alarm (>= 30 s).
+   */
+  async assertChromeExtensionConnected() {
+    if (this.extensionBridge.isConnected) return;
+    let installed = false;
+    try {
+      installed = Boolean(this.extensionBridge.expectsReconnect());
+    } catch {
+      installed = false;
+    }
+    if (installed && this.extensionBridge.reconnectGraceMs > 0) {
+      await this.extensionBridge.waitForConnection(this.extensionBridge.reconnectGraceMs);
+    }
     if (!this.extensionBridge.isConnected) {
       throw this.chromeExtensionUnavailableError();
     }
@@ -1094,7 +1108,7 @@ export class BrowserRuntime {
   async nameSession(browserId, name) {
     const id = this.normalizeBrowserId(browserId);
     if (id === "chrome") {
-      this.assertChromeExtensionConnected();
+      await this.assertChromeExtensionConnected();
       await this.extensionBridge.call("nameSession", { sessionId: "default", name });
     }
   }
@@ -1103,7 +1117,7 @@ export class BrowserRuntime {
     const id = this.normalizeBrowserId(browserId);
     if (id === "chrome") {
       // Strict fail-closed policy: NEVER launch headless Playwright Chromium for "chrome"!
-      this.assertChromeExtensionConnected();
+      await this.assertChromeExtensionConnected();
       throw new Error('Internal error: "chrome" must route exclusively through ChromeExtensionBridge.');
     }
     if (id !== "iab") {
@@ -1145,7 +1159,7 @@ export class BrowserRuntime {
 
     // Strict fail-closed policy for "chrome" (also the default when browserId is omitted!)
     if (id === "chrome") {
-      this.assertChromeExtensionConnected();
+      await this.assertChromeExtensionConnected();
       const created = await this.extensionBridge.call("createTab", {
         sessionId: "default",
         sessionName: options.sessionName,
@@ -1184,7 +1198,7 @@ export class BrowserRuntime {
   }
 
   async claimChromeTab(providerTabId) {
-    this.assertChromeExtensionConnected();
+    await this.assertChromeExtensionConnected();
     const claimed = await this.extensionBridge.call("claimTab", {
       sessionId: "default",
       providerTabId: Number(providerTabId),
@@ -1204,7 +1218,7 @@ export class BrowserRuntime {
   async listTabs(browserFilter) {
     const normFilter = browserFilter ? this.normalizeBrowserId(browserFilter) : null;
     if (normFilter === "chrome") {
-      this.assertChromeExtensionConnected();
+      await this.assertChromeExtensionConnected();
     }
 
     const infos = [];
@@ -1229,7 +1243,7 @@ export class BrowserRuntime {
   async getTab(reference, { browser } = {}) {
     const normBrowser = browser ? this.normalizeBrowserId(browser) : null;
     if (normBrowser === "chrome") {
-      this.assertChromeExtensionConnected();
+      await this.assertChromeExtensionConnected();
     }
 
     if (typeof reference === "string") {
@@ -1239,7 +1253,7 @@ export class BrowserRuntime {
       // Support claiming an existing Chrome tab by numeric providerTabId or "chrome-tab-<id>"
       const chromeMatch = reference.match(/^(?:chrome-tab-)?(\d+)$/);
       if (chromeMatch && (!normBrowser || normBrowser === "chrome")) {
-        this.assertChromeExtensionConnected();
+        await this.assertChromeExtensionConnected();
         return this.claimChromeTab(Number(chromeMatch[1]));
       }
       throw new Error(`Tab "${reference}" not found.`);
