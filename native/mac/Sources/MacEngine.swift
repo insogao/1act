@@ -378,6 +378,9 @@ final class MacComputerUseEngine: @unchecked Sendable {
       if let firstFrame = axFrame(windows[0]) {
         appWindowFrameCache[bundleId] = firstFrame
       }
+      if isMinimized(windows[0]) {
+        noWindowReason = "the only usable window of \(displayName) is minimized; macOS does not draw minimized windows, so there is nothing to capture. Accessibility reads and actions still work. 1Act does not restore windows (that would bring them to the front)."
+      }
       var totalNodes = 0
       var visited = Set<AXUIElement>()
       let maxNodes = 600
@@ -425,7 +428,8 @@ final class MacComputerUseEngine: @unchecked Sendable {
         let frame = axFrame(win)
         let frameStr = frame.map { "[\(Int($0.origin.x)), \(Int($0.origin.y)), \(Int($0.size.width)), \(Int($0.size.height))]" } ?? ""
         let focusedFlag = (axBool(win, kAXMainAttribute) == true) ? " (main)" : ""
-        lines.append("Window \(wIdx + 1): \"\(escapeText(winTitle))\" \(frameStr)\(focusedFlag)")
+        let minimizedFlag = isMinimized(win) ? " (minimized: accessibility actions only — no screenshots; keys limited to typing and Return)" : ""
+        lines.append("Window \(wIdx + 1): \"\(escapeText(winTitle))\" \(frameStr)\(focusedFlag)\(minimizedFlag)")
         walkAX(
           element: win,
           window: win,
@@ -633,9 +637,11 @@ final class MacComputerUseEngine: @unchecked Sendable {
   private func orderedWindows(_ axApp: AXUIElement) -> [AXUIElement] {
     let windows = axElements(axApp, kAXWindowsAttribute).filter {
       guard let frame = axFrame($0) else { return true }
-      return frame.width >= 100 && frame.height >= 50 && axBool($0, kAXMinimizedAttribute) != true
+      return frame.width >= 100 && frame.height >= 50
     }
     func rank(_ window: AXUIElement) -> Int {
+      // Minimized windows stay usable through accessibility actions, but a visible window wins.
+      if axBool(window, kAXMinimizedAttribute) == true { return -1 }
       if !modalChildren(window).isEmpty { return 3 }
       if axBool(window, kAXFocusedAttribute) == true { return 2 }
       if axBool(window, kAXMainAttribute) == true { return 1 }
@@ -727,6 +733,22 @@ final class MacComputerUseEngine: @unchecked Sendable {
         throw NSError(domain: "OneActMac", code: 404, userInfo: [
           NSLocalizedDescriptionKey: "Element index \(idx) not found for \(bundleId). Call getAXState() first."
         ])
+      }
+      if isMinimized(cached.window) {
+        guard !foreground else { throw minimizedError("Foreground input") }
+        targetWindows[bundleId] = cached.window
+        let actions = axActionNames(cached.element)
+        if isPlainLeftSingle, actions.contains("AXPress"),
+           AXUIElementPerformAction(cached.element, kAXPressAction as CFString) == .success {
+          usleep(130_000)
+          return
+        }
+        let textRoles: Set<String> = ["AXTextField", "AXTextArea", "AXSearchField", "AXComboBox"]
+        if isPlainLeftSingle, textRoles.contains(cached.role),
+           AXUIElementSetAttributeValue(cached.element, kAXFocusedAttribute as CFString, kCFBooleanTrue) == .success {
+          return
+        }
+        throw minimizedError("Clicking element \(idx)")
       }
       try prepareInput(app, window: cached.window, foreground: foreground)
       wid = windowID(cached.window, pid: pid).map(Int64.init)
@@ -949,6 +971,16 @@ final class MacComputerUseEngine: @unchecked Sendable {
   func pressKey(appQuery: String, key: String, durationMs: Int?, foreground: Bool = false) throws {
     try checkNotCancelled()
     let app = try ensureApp(appQuery, activate: false)
+    if minimizedInputWindow(app) != nil {
+      let k = key.lowercased()
+      guard k == "return" || k == "enter" || k == "kp_enter",
+            let field = focusedElement(app),
+            AXUIElementPerformAction(field, "AXConfirm" as CFString) == .success else {
+        throw minimizedError("Key '\(key)'")
+      }
+      ensurePipForApp(app)
+      return
+    }
     try prepareInput(app, foreground: foreground)
     let pid = app.processIdentifier
     ensurePipForApp(app)
@@ -968,6 +1000,15 @@ final class MacComputerUseEngine: @unchecked Sendable {
   func typeText(appQuery: String, text: String, foreground: Bool = false) throws {
     try checkNotCancelled()
     let app = try ensureApp(appQuery, activate: false)
+    if minimizedInputWindow(app) != nil {
+      // No window to receive key events: write into the focused field (replaces its value).
+      guard let field = focusedElement(app),
+            AXUIElementSetAttributeValue(field, kAXValueAttribute as CFString, text as CFTypeRef) == .success else {
+        throw minimizedError("Typing (no settable focused field)")
+      }
+      ensurePipForApp(app)
+      return
+    }
     try prepareInput(app, foreground: foreground)
     let pid = app.processIdentifier
     ensurePipForApp(app)
@@ -1186,6 +1227,31 @@ final class MacComputerUseEngine: @unchecked Sendable {
     guard AXUIElementCopyActionNames(el, &arr) == .success, let names = arr as? [String] else { return [] }
     return names
   }
+  private func isMinimized(_ window: AXUIElement) -> Bool {
+    axBool(window, kAXMinimizedAttribute) == true
+  }
+
+  /// The window input would go to, if it is minimized (no WindowServer window to route events to).
+  private func minimizedInputWindow(_ app: NSRunningApplication) -> AXUIElement? {
+    let bundleId = app.bundleIdentifier ?? ""
+    let windows = orderedWindows(AXUIElementCreateApplication(app.processIdentifier))
+    let selected = targetWindows[bundleId] ?? windows.first
+    guard let window = selected, isMinimized(window) else { return nil }
+    return window
+  }
+
+  private func focusedElement(_ app: NSRunningApplication) -> AXUIElement? {
+    var ref: CFTypeRef?
+    guard AXUIElementCopyAttributeValue(AXUIElementCreateApplication(app.processIdentifier), kAXFocusedUIElementAttribute as CFString, &ref) == .success,
+          let value = ref, CFGetTypeID(value) == AXUIElementGetTypeID() else { return nil }
+    return (value as! AXUIElement)
+  }
+
+  private func minimizedError(_ what: String) -> NSError {
+    NSError(domain: "OneActMac", code: 409, userInfo: [NSLocalizedDescriptionKey:
+      "\(what) is not possible while the window is minimized (no event target). Accessibility press/focus, typing into the focused field and Return work; otherwise ask the user to restore the window. No input was sent."])
+  }
+
   /// Remote (XPC-hosted) sheets such as the file picker can report a frame smaller than what is
   /// drawn; the union with their children's frames covers the visible panel including its buttons.
   private func visualFrame(of element: AXUIElement, depth: Int) -> CGRect? {
