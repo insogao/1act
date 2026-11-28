@@ -1,6 +1,6 @@
 # 给其他 AI 的独立调研与体验任务
 
-请接手独立复查 1Act，不要默认前一位 agent 的结论正确。仓库是 `https://github.com/insogao/1act`，本机 checkout 是 `/Users/gaoshizai/work/codexuse`。本次先归档，不继续增加功能；优先给出反证和可复现问题。
+请接手独立复查 1Act，不要默认前一位 agent 的结论正确。仓库是 `https://github.com/insogao/1act`，本机 checkout 是 `/Users/gaoshizai/work/codexuse`。本次先归档，不继续增加功能；优先给出反证和可复现问题。稳定入口是 `archive-2026-11-29` 标签，实施代码提交为 `038a22f63a4f750df9f0ac6b839892a9f86bb3a4`。
 
 先读 `AGENTS.md`、`README.md`、`docs/investigations/2026-11-29-computer-browser-use.md` 和其 evidence 目录。原始 `HANDOFF_FOR_CODEX.md` 只作历史背景。报告必须写明使用的提交 SHA、系统版本、实际执行工具与截图来源。
 
@@ -53,6 +53,7 @@ node ./bin/1act.mjs doctor
 
 ## 任务 C 可选 权限和多 agent 边界
 
+- 核查产品级逐 App／逐网站授权与系统 TCC 是否被混为一谈。当前没有原生同等的产品策略层；检查本地 WebSocket Origin、扩展身份、连接替换、伪造 hello/响应等边界。连接握手不是身份认证。用隔离测试端口复现，不要劫持真实 Chrome 的生产连接。
 - 检查首次辅助功能、录屏、二次屏幕访问确认、重启和权限撤销后，向导是否如实显示能力。当前已授权机器没有重走首次授权流程。
 - 检查 HTML paste 的剪贴板恢复、取消、输入焦点变化和用户同时复制是否丢数据。普通文本现走 Unicode 输入，不走共享剪贴板。
 - 检查并行 CLI/MCP、默认 browser session、持久 REPL 和隐藏状态。当前并没有完成聊天级隔离，不得宣称“多个 AI 同时操作完全互不影响”。
