@@ -17,6 +17,8 @@ The user's explicit Focus action may reveal the target window. Do not call `tab.
 
 ## Connect and inspect
 
+Run `node ./bin/1act.mjs docs` (or `~/.1act/bin/1act docs`) first: it prints the full `cua` API reference. The JS REPL prints it only once per daemon session, so a new agent may not see it otherwise. Observation and skill methods print a summary; for other return values use `nodeRepl.write(JSON.stringify(value))`.
+
 ```bash
 node ./bin/1act.mjs doctor
 node ./bin/1act.mjs js 'let app = await cua.getApp("TextEdit");'

@@ -810,12 +810,43 @@ class ChromeExtensionTab {
     });
   }
 
+  async _tabMeta() {
+    return this.bridge.call("getTabMeta", { providerTabId: this.providerTabId }).catch(() => null);
+  }
+
+  /**
+   * If an input started a navigation (URL changed or the tab began loading within ~0.7 s),
+   * wait for it to finish (<= 10 s) so the next observation shows the new page.
+   */
+  async _settleNavigation(before) {
+    const start = Date.now();
+    let navigating = false;
+    while (Date.now() - start < 700) {
+      const meta = await this._tabMeta();
+      if (!meta) return;
+      if (meta.status === "loading" || (before && meta.url !== before.url)) {
+        navigating = true;
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    if (!navigating) return;
+    const deadline = Date.now() + 10_000;
+    while (Date.now() < deadline) {
+      const meta = await this._tabMeta();
+      if (!meta || meta.status === "complete") break;
+      await new Promise((r) => setTimeout(r, 150));
+    }
+    await new Promise((r) => setTimeout(r, 250));
+  }
+
   async click(target, options = {}) {
     this._checkCancelled();
     let x, y;
     if (Array.isArray(target)) [x, y] = [Number(target[0]), Number(target[1])];
     else if (Number.isInteger(target)) [x, y] = await this.getElementCenter(target);
     else throw new TypeError("click target must be elementIndex or [x, y]");
+    const beforeNav = await this._tabMeta();
 
     // Animate 240Hz cursor in Chrome if user is observing this tab (zero-wait if background!)
     await this.bridge.call("moveCursor", { providerTabId: this.providerTabId, x, y, pulseClick: true }).catch(() => {});
@@ -827,6 +858,7 @@ class ChromeExtensionTab {
     if (options.durationMs) await new Promise((r) => setTimeout(r, Math.min(options.durationMs, 30_000)));
     await this.cdp("Input.dispatchMouseEvent", { type: "mouseReleased", x, y, button, clickCount });
     await new Promise((r) => setTimeout(r, 180));
+    await this._settleNavigation(beforeNav);
     await this.updatePipThumbnail();
   }
 
@@ -899,6 +931,7 @@ class ChromeExtensionTab {
     const k = translateKeyChord(key);
     const parts = k.split("+");
     const main = parts[parts.length - 1];
+    const beforeNav = main === "Enter" ? await this._tabMeta() : null;
     let modifiers = 0;
     for (const p of parts.slice(0, -1)) {
       if (p === "Alt") modifiers |= 1;
@@ -912,6 +945,7 @@ class ChromeExtensionTab {
     if (main === "Enter") await this.cdp("Input.dispatchKeyEvent", { type: "char", text: "\r", unmodifiedText: "\r", modifiers });
     await this.cdp("Input.dispatchKeyEvent", { type: "keyUp", key: info.key, code: info.code, windowsVirtualKeyCode: info.keyCode, modifiers });
     await new Promise((r) => setTimeout(r, 180));
+    if (beforeNav) await this._settleNavigation(beforeNav);
     await this.updatePipThumbnail();
   }
 
@@ -948,14 +982,18 @@ class ChromeExtensionTab {
   }
 
   async back() {
+    const beforeNav = await this._tabMeta();
     await this.cdp("Runtime.evaluate", { expression: "history.back()" });
     await new Promise((r) => setTimeout(r, 300));
+    await this._settleNavigation(beforeNav);
     await this.updatePipThumbnail();
   }
 
   async forward() {
+    const beforeNav = await this._tabMeta();
     await this.cdp("Runtime.evaluate", { expression: "history.forward()" });
     await new Promise((r) => setTimeout(r, 300));
+    await this._settleNavigation(beforeNav);
     await this.updatePipThumbnail();
   }
 

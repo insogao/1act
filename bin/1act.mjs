@@ -136,6 +136,7 @@ function printHelp() {
   console.log(`1act — Unified Computer Use & Browser Use runtime (cua_repl)
 
 Usage:
+  1act docs                 Print the full cua API reference (read this first)
   1act js '<code>'          Execute JavaScript in the persistent cua_repl daemon
   1act js -                 Read JavaScript from stdin (great for multiline blocks)
   1act js --file <path>     Execute a JavaScript file in the persistent session
@@ -298,6 +299,11 @@ async function main() {
 
   if (cmd === "prompt") {
     printAgentPrompt();
+    return;
+  }
+
+  if (cmd === "docs") {
+    console.log(CORE_DOCUMENTATION);
     return;
   }
 

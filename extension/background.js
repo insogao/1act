@@ -449,7 +449,7 @@ async function handleRpc(method, params = {}) {
 
     case "getTabMeta": {
       const tab = await chrome.tabs.get(Number(params.providerTabId));
-      return { id: `chrome-tab-${tab.id}`, providerTabId: tab.id, title: tab.title || "", url: tab.url || "" };
+      return { id: `chrome-tab-${tab.id}`, providerTabId: tab.id, title: tab.title || "", url: tab.url || "", status: tab.status || "" };
     }
 
     default:

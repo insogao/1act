@@ -385,9 +385,15 @@ export function createCuaApi({
      *   { id, user, files: [{ kind, filename, state, path }] } saved under Downloads/<subdir>.
      */
     cua.x = {
-      async resolveMedia(postUrl) {
+      async resolveMedia(postUrl, options) {
         await browserRuntime.assertChromeExtensionConnected();
-        return browserRuntime.extensionBridge.call("xMediaResolve", { url: String(postUrl) }, { timeoutMs: 30_000 });
+        const result = await browserRuntime.extensionBridge.call("xMediaResolve", { url: String(postUrl) }, { timeoutMs: 30_000 });
+        maybeEmitText(
+          `X post ${result.id} (@${result.user}): ${result.items.length} media item(s)\n` +
+            result.items.map((it) => `  ${it.kind}${it.bitrate ? ` ${Math.round(it.bitrate / 1000)} kbps` : ""}: ${it.filename}`).join("\n"),
+          options
+        );
+        return result;
       },
       async downloadMedia(postUrl, options = {}) {
         await browserRuntime.assertChromeExtensionConnected();
