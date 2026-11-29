@@ -16,5 +16,6 @@
   },
   "dependencies": {
     "playwright-core": "^1.50.0"
-  }
+  },
+  "license": "MIT"
 }
