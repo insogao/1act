@@ -47,8 +47,10 @@ Reasons: `authentication`, `captcha`, `user_requested`, `other`. Requesting take
 marks handoff and adds amber preview styling with visible 去处理 and 完成 buttons.
 The preview remains bound to its existing GUI host and respects dismissal. 去处理
 and clicking a native notification explicitly focus that exact Chrome tab/window.
-No automatic focus occurs unless `ONEACT_TAKEOVER_AUTO_FOCUS=1` is configured in the
-daemon environment. Notifications use UNUserNotificationCenter only if permission
+Because the user must act now, requesting takeover brings that exact tab and its Chrome
+window to the front automatically (the one deliberate exception to background-only
+operation). Set `ONEACT_TAKEOVER_AUTO_FOCUS=0` in the daemon environment to keep it in the
+background. Notifications use UNUserNotificationCenter only if permission
 is already granted; denied/not-yet-granted authorization leaves the card available
 and does not trigger a system prompt during an agent task.
 

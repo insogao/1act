@@ -31,7 +31,7 @@ final class MacComputerUseEngine: @unchecked Sendable {
   private let cancelLock = NSLock()
   private var _cancelled = false
 
-  weak var pipStack: PIPStackController?
+  weak var pipStack: PIPHostRouter?
   weak var cursorWindow: ComputerUseCursorWindowController?
   var hudEnabled: Bool = (ProcessInfo.processInfo.environment["ONEACT_NO_HUD"] != "1")
 

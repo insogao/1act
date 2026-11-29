@@ -753,7 +753,7 @@ export class ChromeExtensionTab {
     });
   }
 
-  async updatePipThumbnail() {
+  async updatePipThumbnail({ title } = {}) {
     if (!this.hudClient?.hudEnabled) return;
     try {
       const [shot, meta] = await Promise.all([
@@ -763,12 +763,52 @@ export class ChromeExtensionTab {
       await this.hudClient.pipUpsert({
         presentationId: this.presentationId,
         mode: "chrome",
-        title: truncate(meta.title || meta.url || "Chrome", 34),
+        title: title || truncate(meta.title || meta.url || "Chrome", 34),
         base64: shot.data,
       });
     } catch {
-      // ignore if tab closed
+      return; // tab closed
     }
+    // The card is live (like Codex): keep streaming frames while the agent works on this tab.
+    this._lastActionAt = Date.now();
+    this._startLivePreview();
+  }
+
+  /** Streams ~4 fps downscaled frames into this tab's card. Runs while the agent keeps acting on
+   *  the tab (stops 60 s after its last action), during a user takeover (up to 15 min), and ends
+   *  at turn end, tab close or the first capture error. Frames never reorder or reopen cards. */
+  _startLivePreview() {
+    if (this._live || !this.hudClient?.pipFrame) return;
+    this._live = true;
+    const frameMs = Number(process.env.ONEACT_PREVIEW_FRAME_MS) || 250;
+    const loop = async () => {
+      while (this._live) {
+        const started = Date.now();
+        const idleLimit = this._takeoverMessage ? 15 * 60_000 : 60_000;
+        if (started - this._lastActionAt > idleLimit) break;
+        try {
+          if (this._takeoverMessage) {
+            const state = await this.bridge.call("takeoverStatus", { sessionId: this.sessionId, providerTabId: this.providerTabId });
+            if (state.status !== "pending") { this._takeoverMessage = null; this._lastActionAt = Date.now(); }
+          }
+          const shot = await this.bridge.call("captureScreenshot", {
+            sessionId: this.sessionId, providerTabId: this.providerTabId, format: "jpeg", quality: 62, maxWidth: 720,
+          });
+          if (!this._live) break;
+          await this.hudClient.pipFrame({ presentationId: this.presentationId, base64: shot.data });
+        } catch {
+          break; // tab closed or no longer claimed
+        }
+        await new Promise((r) => setTimeout(r, Math.max(30, frameMs - (Date.now() - started))));
+      }
+      this._live = false;
+    };
+    loop();
+  }
+
+  stopPreviewRefresh() {
+    this._live = false;
+    this._takeoverMessage = null;
   }
 
   async captureAXTree() {
@@ -1024,6 +1064,7 @@ export class ChromeExtensionTab {
   }
 
   async close() {
+    this.stopPreviewRefresh();
     await this.hudClient?.pipRemove?.(this.presentationId).catch(() => {});
     return this.bridge.call("closeTab", { sessionId: this.sessionId, providerTabId: this.providerTabId });
   }
@@ -1032,10 +1073,11 @@ export class ChromeExtensionTab {
     if(!["authentication","captcha","user_requested","other"].includes(reason))throw new Error("Invalid takeover reason");
     message ||= reason==='authentication'?'需要你登录':reason==='captcha'?'需要你完成验证码':'需要你处理';
     await this.bridge.call('requestUserTakeover',{sessionId:this.sessionId,providerTabId:this.providerTabId,reason,message});
-    this.marked='handoff';await this.updatePipThumbnail();
-    await this.hudClient?.pipUpsert?.({presentationId:this.presentationId,mode:"chrome",title:message});
+    this.marked='handoff';this._takeoverMessage=message;await this.updatePipThumbnail({title:message});
     await this.hudClient?.request?.('pip_takeover',{presentationId:this.presentationId,message});
-    if(process.env.ONEACT_TAKEOVER_AUTO_FOCUS==='1')await this.focus();
+    // The user must act now (login, captcha): bring that exact tab and its Chrome window to the
+    // front so they see it immediately. Opt out with ONEACT_TAKEOVER_AUTO_FOCUS=0.
+    if(process.env.ONEACT_TAKEOVER_AUTO_FOCUS!=='0')await this.focus().catch(()=>{});
     return {status:'pending',message};
   }
   async waitForUserTakeover({timeoutMs=120000}={}) {
@@ -1383,6 +1425,7 @@ export class BrowserRuntime {
     for (const [tid, tab] of Array.from(this.tabs.entries())) {
       if (tab.sessionId && tab.sessionId !== (browserSession.getStore() || "default")) continue;
       if (tab.marked === "handoff") continue;
+      tab.stopPreviewRefresh?.(); // live frames must not keep running into a completed card
       if (status === "completed") await this.hudClient?.pipComplete?.(tab.presentationId).catch(() => {});
       else await this.hudClient?.pipRemove?.(tab.presentationId).catch(() => {});
       if (closeUnmarked && tab instanceof PlaywrightManagedTab && tab.origin === "agent" && !tab.marked) {

@@ -1,8 +1,8 @@
 # Working on 1Act
 
-Read `README.md` and `docs/investigations/2026-11-29-computer-browser-use.md` before changing input, previews, permissions, or installation. `HANDOFF_FOR_CODEX.md` contains historical hypotheses; it is not proof of current behavior.
+Read `docs/development.md` and `docs/investigations/2026-11-29-computer-browser-use.md` before changing input, previews, permissions, or installation. `HANDOFF_FOR_CODEX.md` contains historical hypotheses; it is not proof of current behavior.
 
-- Ordinary native actions must stay in the background. Do not activate/raise the target, post global HID input, or switch tools to force a foreground fallback. Unsupported or ambiguous targets must fail before input. The user's explicit Focus gesture is a separate action.
+- Ordinary native actions must stay in the background. Do not activate/raise the target, post global HID input, or switch tools to force a foreground fallback. Unsupported or ambiguous targets must fail before input. The user's explicit Focus gesture is a separate action. Exception (product decision): `requestUserTakeover` brings that tab and its Chrome window to the front by default, because the user must act now (opt out: `ONEACT_TAKEOVER_AUTO_FOCUS=0`).
 - Bind previews to a known GUI caller/host. Do not use a global floating panel or bind an arbitrary foreground app. Preserve explicit host choices and user dismissal. Cross-process following is not true embedding inside Codex.
 - Report which runtime performed each action: 1Act's CLI/MCP/extension versus Codex's built-in CUA. Read-only native CUA observations may affect the environment; repeat important tests with an isolated target PID and without native CUA participation.
 - A foreground PID check alone does not detect overlapping windows. Native tests need independent window-order observation, a valid visible host, fresh heartbeat and effective sample coverage. Stop and record an intrusion; do not hide a failure by weakening the observer.

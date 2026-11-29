@@ -28,9 +28,9 @@ test('bridge attaches calling session and idle configuration',async()=>{
  const params=await browserSession.run('agent-b',()=>bridge.call('listTabs'));
  assert.equal(params.sessionId,'agent-b');assert.equal(params.turnIdleMinutes,10);bridge.close();
 });
-test('takeover requests handoff and card without focus, wait returns done or timeout',async()=>{
+test('takeover requests handoff, shows the card and brings the tab forward, wait returns done or timeout',async()=>{
  const calls=[],native=[];let status='pending';
  const tab=new ChromeExtensionTab({id:'chrome-tab-4',providerTabId:4,bridge:{call:async(m,p)=>{calls.push(m);return m==='takeoverStatus'?{status}:{url:'https://example.com/login'};}},hudClient:{pipUpsert:async p=>native.push(p),request:async(m,p)=>native.push({m,...p})}});
- await tab.requestUserTakeover('authentication');assert.equal(tab.marked,'handoff');assert.equal(calls.includes('focusTab'),false);assert.equal(native.at(-1).m,'pip_takeover');
+ await tab.requestUserTakeover('authentication');assert.equal(tab.marked,'handoff');assert.equal(calls.includes('focusTab'),true);assert.equal(native.at(-1).m,'pip_takeover');
  assert.equal((await tab.waitForUserTakeover({timeoutMs:0})).status,'timeout');status='done';assert.equal((await tab.waitForUserTakeover()).status,'done');
 });

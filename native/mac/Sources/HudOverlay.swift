@@ -791,6 +791,27 @@ final class PIPStackController: NSObject {
     presentationOrder.first
   }
 
+  /// Per-host routing (PIPHostRouter): which presentations this host's stack owns.
+  func owns(_ presentationId: String) -> Bool { cardsById[presentationId] != nil }
+  var isEmpty: Bool { presentationOrder.isEmpty }
+  var hostPid: pid_t? { externalHost?.pid }
+  var hostIsFrontmost: Bool {
+    guard let pid = externalHost?.pid else { return hostWindow != nil }
+    return NSWorkspace.shared.frontmostApplication?.processIdentifier == pid
+  }
+  /// "Hide for all sessions" from this stack's menu applies to every host's stack.
+  var onHideAllRequested: (() -> Void)?
+
+  /// Release everything when the router drops this stack (its host app quit).
+  func tearDown() {
+    for id in presentationOrder { idleWorkItems.removeValue(forKey: id)?.cancel(); removeCardInternal(id) }
+    presentationOrder.removeAll()
+    hostTimer?.invalidate(); hostTimer = nil
+    if let o = hostObserver { NSWorkspace.shared.notificationCenter.removeObserver(o); hostObserver = nil }
+    hidePanelOnly()
+    panel = nil; contentView = nil
+  }
+
   override init() {
     super.init()
     let stored = UserDefaults.standard.double(forKey: Self.maxSizeKey)
@@ -821,11 +842,15 @@ final class PIPStackController: NSObject {
   }
 
   func autoAttachHost(candidatePids: [pid_t]) -> Bool {
-    guard hostWindow == nil, !explicitExternalHost else { return true }
+    guard hostWindow == nil else { return true }
     guard let caller = candidatePids.compactMap({ NSRunningApplication(processIdentifier: $0) }).first(where: {
       $0.activationPolicy == .regular && $0.bundleIdentifier != Bundle.main.bundleIdentifier
-    }), let appId = caller.bundleIdentifier,
-    let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]],
+    }), let appId = caller.bundleIdentifier else { return false }
+    // An explicit host choice applies to callers from that host app only. A call from a
+    // different GUI host (e.g. Claude after T3 attached explicitly) must follow its own caller,
+    // otherwise one stale explicit attach pins every later agent's preview to the wrong app.
+    if explicitExternalHost, let current = externalHost, current.pid == caller.processIdentifier { return true }
+    guard let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]],
     let info = windows.first(where: {
       guard ($0[kCGWindowOwnerPID as String] as? Int32) == caller.processIdentifier,
             ($0[kCGWindowLayer as String] as? Int) == 0,
@@ -949,6 +974,18 @@ final class PIPStackController: NSObject {
     }
   }
 
+  /// Live frame for an existing card (browser live preview). Unlike upsert it never reorders the
+  /// stack, reopens a completed card, or touches the title, so frames from several tabs don't fight.
+  func updateFrame(presentationId: String, base64: String) {
+    guard !alwaysHide, let card = cardsById[presentationId], !card.completed,
+          let data = Data(base64Encoded: base64),
+          let src = CGImageSourceCreateWithData(data as CFData, nil),
+          let cgImage = CGImageSourceCreateImageAtIndex(src, 0, nil) else { return }
+    let oldAspect = card.aspectRatio
+    card.updateImage(cgImage)
+    if abs(card.aspectRatio - oldAspect) > 0.01 { layoutStack() }
+  }
+
   func updateCursor(presentationId: String, nx: Double, ny: Double, click: Bool) {
     guard !hiddenByUser && !alwaysHide else { return }
     guard let card = cardsById[presentationId] else { return }
@@ -1070,7 +1107,7 @@ final class PIPStackController: NSObject {
   }
 
   @objc private func menuHideAll() {
-    hideAll()
+    if let all = onHideAllRequested { all() } else { hideAll() }
   }
 
   // MARK: Internals
