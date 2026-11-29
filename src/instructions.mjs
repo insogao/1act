@@ -83,6 +83,9 @@ await cua.x.resolveMedia("https://x.com/<user>/status/<id>"); // { id, user, tex
 await cua.x.downloadMedia(postUrl, { kinds?: ["video"], subdir?: "1Act/X" }); // saves via Chrome Downloads -> { files: [{ state, path }] }
 \`\`\`
 
+### Multiple agents
+Each calling agent gets its own JS bindings (set \`ONEACT_SESSION\` to choose the session explicitly). Calls from different agents run one at a time; if another agent holds 1Act you see \`[1act] busy: …\` on stderr and your call runs automatically when it is free — do not retry. \`1act status\` shows who holds 1Act and the queue. Only touch tabs you created.
+
 ### Discovery & Output
 \`\`\`typescript
 await cua.getState(); // apps + browsers + tabs

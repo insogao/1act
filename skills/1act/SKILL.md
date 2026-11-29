@@ -74,6 +74,10 @@ Completed work retains its last preview, shows the app icon and green check, the
 
 For API details, use first-call runtime documentation and README. For implementation evidence, failures, and unresolved limitations, read `docs/investigations/2026-11-29-computer-browser-use.md`. Do not claim complete Codex parity, exact window glow, or per-chat isolation without corresponding evidence.
 
+## Several agents at once
+
+Each agent process gets its own JS bindings, so your `tab` variables are not overwritten by another agent (set `ONEACT_SESSION=<name>` to pick a session explicitly). Calls from different agents are queued one at a time. When another agent holds 1Act, stderr shows `[1act] busy: … you are #N in the queue`; wait — the call runs automatically and the queue time does not count against `--timeout`. If it waits longer than 180 s it fails with "Your code did NOT run". `1act status` shows the holder and queue. Never close or drive tabs you did not create.
+
 ## Skill: X (Twitter) media download
 
 For a post the user asks about, use the extension-backed skill instead of scraping the page:

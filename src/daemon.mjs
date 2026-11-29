@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { BrowserRuntime } from "./browser-runtime.mjs";
 import { MacComputerUseClient } from "./mac-client.mjs";
+import { BusyError, BusyLock } from "./busy-lock.mjs";
 import { CuaReplEngine } from "./repl-engine.mjs";
 
 export function getRuntimeDir() {
@@ -29,12 +30,26 @@ export async function startDaemon({ runtimeDir = getRuntimeDir() } = {}) {
 
   const macClient = new MacComputerUseClient({ runtimeDir });
   const browserRuntime = new BrowserRuntime({ hudClient: macClient });
-  const repl = new CuaReplEngine({
-    macClient,
-    browserRuntime,
-    runtimeDir,
-    surfaces: { computer: true, browser: true },
-  });
+  // One JS binding scope per calling agent so two agents never overwrite each other's `tab`
+  // variables. The CLI derives the session from the calling agent process (or ONEACT_SESSION).
+  const sessionIdleMs = Number(process.env.ONEACT_SESSION_IDLE_MS || 2 * 60 * 60 * 1000);
+  const sessions = new Map();
+  const replFor = (key = "default") => {
+    const now = Date.now();
+    for (const [k, s] of sessions) if (k !== key && now - s.lastUsed > sessionIdleMs) sessions.delete(k);
+    let s = sessions.get(key);
+    if (!s) {
+      s = {
+        repl: new CuaReplEngine({ macClient, browserRuntime, runtimeDir, surfaces: { computer: true, browser: true } }),
+        lastUsed: now,
+      };
+      sessions.set(key, s);
+    }
+    s.lastUsed = now;
+    return s.repl;
+  };
+  const lock = new BusyLock();
+  const defaultQueueTimeoutMs = Number(process.env.ONEACT_QUEUE_TIMEOUT_MS || 180_000);
 
   const idleTimeoutMs = Number(process.env.ONEACT_IDLE_TIMEOUT_MS || 30 * 60 * 1000);
   let idleTimer = null;
@@ -72,19 +87,12 @@ export async function startDaemon({ runtimeDir = getRuntimeDir() } = {}) {
     process.exit(exitCode);
   };
 
-  // Serialize REPL calls so concurrent CLI invocations don't interleave outputs
-  let queue = Promise.resolve();
-  const enqueue = (fn) => {
-    const next = queue.then(fn, fn);
-    queue = next.then(
-      () => {},
-      () => {}
-    );
-    return next;
-  };
-
   server = net.createServer((socket) => {
     let buffer = "";
+    let markGone;
+    const gone = new Promise((resolve) => (markGone = resolve));
+    socket.on("close", () => markGone());
+    socket.on("error", () => markGone());
     socket.on("data", (chunk) => {
       buffer += chunk.toString("utf8");
       let idx;
@@ -102,8 +110,28 @@ export async function startDaemon({ runtimeDir = getRuntimeDir() } = {}) {
         }
 
         resetIdleTimer();
-        enqueue(async () => {
+        const session = String(req.params?.session || "default");
+        const label = String(req.params?.label || session);
+        if (req.method === "status") {
+          socket.write(JSON.stringify({ id: req.id, ok: true, ...lock.status(), sessions: [...sessions.keys()] }) + "\n");
+          continue;
+        }
+        (async () => {
+          let release = null;
           try {
+            if (req.method !== "ping" && req.method !== "stop") {
+              release = await lock.acquire(
+                { session, label },
+                {
+                  queueTimeoutMs: Number(req.params?.queueTimeoutMs ?? defaultQueueTimeoutMs),
+                  gone,
+                  onQueued: (info) => socket.write(JSON.stringify({ id: req.id, event: "queued", ...info }) + "\n"),
+                }
+              );
+              if (release.waitedMs > 0 && req.method === "js") {
+                socket.write(JSON.stringify({ id: req.id, event: "started", waitedMs: release.waitedMs }) + "\n");
+              }
+            }
             let result;
             switch (req.method) {
               case "ping":
@@ -112,12 +140,12 @@ export async function startDaemon({ runtimeDir = getRuntimeDir() } = {}) {
               case "js":
                 await macClient.clearCancelled();
                 if (Array.isArray(req.params?.callerPids)) await macClient.autoAttachHost(req.params.callerPids);
-                result = await repl.evalJs(String(req.params?.code ?? ""), {
+                result = await replFor(session).evalJs(String(req.params?.code ?? ""), {
                   timeoutMs: req.params?.timeoutMs ?? 120_000,
                 });
                 break;
               case "js_reset":
-                result = repl.reset();
+                result = replFor(session).reset();
                 break;
               case "turn_ended":
                 await browserRuntime.handleTurnEnded({ closeUnmarked: Boolean(req.params?.closeUnmarkedTabs), status: req.params?.status || "completed" });
@@ -185,11 +213,14 @@ export async function startDaemon({ runtimeDir = getRuntimeDir() } = {}) {
               JSON.stringify({
                 id: req.id,
                 ok: false,
-                error: err instanceof Error ? err.stack || err.message : String(err),
+                error: err instanceof BusyError ? err.message : err instanceof Error ? err.stack || err.message : String(err),
+                ...(err instanceof BusyError ? { busy: err.busy } : {}),
               }) + "\n"
             );
+          } finally {
+            release?.();
           }
-        });
+        })();
       }
     });
   });
