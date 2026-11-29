@@ -165,7 +165,7 @@ export async function runMcpServer() {
 
             if (['skills_list', 'skills_describe', 'skills_run'].includes(toolName)) {
               try {
-                const value = toolName === 'skills_list' ? skills.list() : toolName === 'skills_describe' ? skills.describe(args.name) : await skills.run(args.name, args.args || {});
+                const value = toolName === 'skills_list' ? skills.list() : toolName === 'skills_describe' ? skills.describe(args.name) : await skills.run(args.name, args.args || {}, {version:args.version});
                 send({ jsonrpc: '2.0', id: req.id, result: { content: [{ type: 'text', text: JSON.stringify(value) }], isError: false } });
               } catch (error) {
                 send({ jsonrpc: '2.0', id: req.id, result: { content: [{ type: 'text', text: error.message }], isError: true } });

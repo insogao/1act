@@ -3,8 +3,25 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { UserSkills, validateManifest } from './user-skills.mjs';
+const usage = {
+ new:'new NAME [--site HOST] [--dir PATH]', list:'list', link:'link DIR',
+ unlink:'unlink NAME   (keep published versions, dev source and data)',
+ install:'install DIR|ZIP|URL [--dev]', publish:'publish NAME', versions:'versions NAME',
+ rollback:'rollback NAME [VERSION]', pause:'pause NAME', resume:'resume NAME',
+ enable:'enable NAME', disable:'disable NAME', logs:'logs NAME',
+ remove:'remove NAME [--purge]   (remove dev link and all published versions; --purge also deletes data; always keep dev source)',
+ run:'run NAME [--args JSON] [--version VERSION]', test:'test NAME [--args JSON] [--version VERSION]',
+};
+export function skillHelp(action) {
+ return 'Usage: 1act skill '+(usage[action] || '<command>\n'+Object.values(usage).map(u=>'  1act skill '+u).join('\n'));
+}
 export async function skillCli(argv,{run,unregister}={}){
- const [action,name]=argv,s=new UserSkills();
+ const [action,name]=argv;
+ if(!action||argv.includes('--help')||argv.includes('-h')||action==='help')return skillHelp(action==='help'?name:action);
+ if(!usage[action])throw Error('Unknown skill command: '+action+'\n'+skillHelp());
+ if(action!=='list'&&(!name||name.startsWith('-'))&&!(action==='new'&&name==='--site'))throw Error(skillHelp(action));
+ for(const flag of ['--args','--version','--dir','--site'])if(argv.includes(flag)&&(!argv[argv.indexOf(flag)+1]||argv[argv.indexOf(flag)+1].startsWith('--')))throw Error('Missing value for '+flag+'\n'+skillHelp(action));
+ const s=new UserSkills();
  if(action==='new'){
  const i=argv.indexOf('--site'),host=i<0?'example.com':argv[i+1],n=name==='--site'?host.replace(/\./g,'-'):name;
  const manifest={name:n,version:'1.0.0',summary:'Describe this skill',description:'Workspace skill',entry:'main.mjs',params:{type:'object',properties:{url:{type:'string'}},additionalProperties:false},returns:{type:'object'},sites:[`https://${host}/*`],hosts:[],permissions:['fs.read','fs.write','browser.tabs','browser.evaluate']};validateManifest(manifest);
@@ -38,7 +55,8 @@ with zipfile.ZipFile(sys.argv[1]) as z:
  if(['pause','disable','resume','enable'].includes(action)){const result=s.setStatus(name,['pause','disable'].includes(action)?'disabled':'enabled');if(['pause','disable'].includes(action))await unregister?.(name);return result;}
  if(action==='logs'){const file=path.join(s.root,'logs','skills',name+'.jsonl');return fs.existsSync(file)?fs.readFileSync(file,'utf8').trim().split('\n').map(line=>JSON.parse(line)):[];}
  if(action==='remove'){const result=s.remove(name,{purge:argv.includes('--purge')});await unregister?.(name);return result;}
+ if(action==='unlink'){const result=s.unlink(name);await unregister?.(name);return result;}
  if(action==='link')return s.link(name);
- if(action==='test'||action==='run'){const i=argv.indexOf('--args');return run(name,i<0?{}:JSON.parse(argv[i+1]));}
+ if(action==='test'||action==='run'){const i=argv.indexOf('--args');const v=argv.indexOf('--version');return run(name,i<0?{}:JSON.parse(argv[i+1]),v<0?{}:{version:argv[v+1]});}
  throw Error('Usage: 1act skill new|run|test|logs|publish|install|versions|rollback|pause|resume|remove');
 }

@@ -23,8 +23,11 @@ immediately. No extension rebuild, reload, daemon restart or confirmation is
 needed per skill. `skill new NAME --dir PATH` creates and links an arbitrary source
 directory. `skill link DIR` or `skill install DIR --dev` links existing source
 without copying. The default dev root is ~/1act-dev; dev sources take precedence
-over installed versions with the same name. `remove` unlinks a dev skill but keeps
-its source. Removed dev sources stay on disk and are hidden from discovery until linked again.
+over installed versions with the same name. `unlink NAME` removes only the dev link (including auto-discovered dev sources),
+keeps the source and all published versions, and makes the active published version
+available again. Unlinked sources stay hidden from discovery until linked again.
+`remove NAME` removes the dev link and **all published versions**, keeping the dev
+source and saved data; `--purge` also deletes saved data. Logs are retained.
 
 Production storage is ~/.1act, with skills below skills/NAME/versions/VERSION/,
 state.json alongside versions/, per-skill data under data/skills/NAME/, links in
@@ -38,6 +41,9 @@ these into the supplied directory, with dev sources under its dev/ subdirectory.
 1act skill install examples/skills/page-links
 1act skill install ./third-party.zip
 1act skill install https://github.com/OWNER/SKILL.git
+1act skill unlink page-title             # use active published version, retain source
+1act skill run page-title --version 1.0.0 --args '{}'
+1act skill test page-title --version 1.0.0 --args '{}'
 1act skill versions page-links
 1act skill rollback page-links 1.0.0
 1act skill pause page-links
@@ -84,7 +90,12 @@ export async function run(ctx,args) {
 ```
 
 `cua.skills.list/describe/run` and MCP skills_list/describe/run expose both built-in
-and user skills. User metadata has source=user, kind=dev/installed,
+and user skills. Select a published version even while a dev link exists with
+`await cua.skills.run("page-title", {}, {version:"1.0.0"})`, or MCP
+`skills_run` arguments `{"name":"page-title","args":{},"version":"1.0.0"}`.
+This does not change the active version; installed pause state still applies.
+CLI `skill --help` and `skill SUBCOMMAND --help` show usage and exit successfully.
+User metadata has source=user, kind=dev/installed,
 status=ready/disabled/invalid and integrity=live/unchanged/modified since install.
 
 The daemon brokers convenience APIs; this is an API transport, not a permission
@@ -96,11 +107,15 @@ boundary. Code may also directly use Node fs/child_process/fetch:
   also available inside the child.
 - ctx.browser.openTab(url): creates an inactive muted Chrome tab, never borrows a
   user's tab; closes run-owned tabs on completion/error/timeout/cancel. Returned
-  tab has id, evaluate(functionOrExpression), getAXState(), click(cssSelector).
+  tab has id, evaluate(functionOrExpression), getAXState(), click(cssSelector),
+  and async close(). close() releases the owned tab immediately; remaining tabs
+  still close automatically on return/error. openTab waits up to 25 seconds for
+  navigation to leave about:blank and commit to the requested origin or Chrome's
+  redirect target, with a matching document URL and document.readyState complete.
   Ownership checks prevent accidental use of another run's tab. Site metadata
   does not constrain network or navigation.
 - ctx.browser.userScripts.register/unregister/execute/status: generic extension
-  RPCs, with the skill name supplied automatically. See dynamic-page-scripts.md.
+  RPCs, with the skill name supplied automatically. Full contract and example below.
 - ctx.computer.getApp(bundleID): existing 1Act App convenience API, supporting
   getAXState/getScreenshot/click/drag/scroll/pressKey/typeText/paste/setValue/selectText.
   No foreground fallback, activation or global HID path is added.
@@ -127,6 +142,86 @@ security sandbox. V8 heap is limited to 256 MiB as an operational default, not a
 hard OS memory cap. Node IPC results must be JSON serializable. Run logs include
 version, integrity, caller session, args digest, API calls, logs, duration and
 result/error status, not full args by default. stdout/stderr are also recorded.
+
+## Browser userScripts contract
+
+All four methods return promises. The current skill name is supplied automatically;
+callers do not pass `skill`. Persistent scripts survive skill completion and Chrome
+worker suspension. Pause, unlink and remove unregister that skill's scripts.
+
+- `status()` takes no arguments and returns
+  `{available:boolean, toggleEnabled:boolean, chromeVersion:string|null, hint:string|null}`.
+  Both booleans reflect a successful Chrome API probe; `chromeVersion` is the major
+  version string; `hint` is null when available, otherwise explains Allow User Scripts.
+- `register({scripts:[{id,matches,js,excludeMatches?,runAt?,allFrames?}]})` returns
+  `{ids:string[],worldId:string}`. `id` is 1–80 letters/digits/dots/underscores/hyphens,
+  starting with a letter/digit. Supply 1–100 scripts with unique ids per call.
+  `matches` is a nonempty array of Chrome match-pattern strings; `excludeMatches`
+  defaults to `[]`. `js` is an async function body string, at most 1,000,000 characters.
+  `runAt` is `document_start`, `document_end` or `document_idle` (default).
+  `allFrames` defaults to false. Return ids are namespaced `1act:SKILL:ID`.
+  Matching ids are replaced; other registrations remain. Scripts run on subsequent
+  matching navigations. A failed Chrome sync retains desired state for reconciliation;
+  a toggle-off error before registration does not persist new scripts.
+- `unregister({ids?:string[]})` returns `{ids:string[]}` (namespaced ids).
+  Input ids are the original short ids; omit ids to remove all. Unknown skill state
+  returns an empty array. Retained scripts receive fresh messaging credentials;
+  already-injected closures lose broker access even after a partial removal.
+- `execute({tabId:number,code:string})` executes once in the main frame of an existing
+  Chrome tab; use `tab.id` from openTab. `code` is an async function body with the
+  same size limit. Explicitly `return` your result. With User Scripts enabled it
+  returns `{fallback:null,results:[{documentId,frameId,result? ,error?}]}` using Chrome's
+  InjectionResult records. The target document is pinned; a navigation race fails.
+  With the toggle off, the CDP path returns `{fallback:"cdp",result}` and has DOM
+  access but **no act API**. Registration has no fallback. Other errors reject.
+
+Inside USER_SCRIPT code, lexical `act` offers these promise-returning methods:
+`act.call(operation,args={})` dispatches a named exported skill operation and returns
+its JSON result; `act.notify(text)` logs through the daemon and returns `{logged:true}`;
+`act.storage.get(key)` returns the saved JSON value (undefined when absent), and
+`act.storage.set(key,value)` returns null. Page storage lives in Chrome local storage,
+separate from daemon `ctx.storage`. Keys have at most 256 characters; set values
+must be defined and JSON serializable. Operation names are 1–100 letters/digits/
+dots/underscores/hyphens, starting with a letter. Args must be an object (up to
+65,536 serialized characters); notifications are strings up to 4,096 characters.
+Use fixed operation names, not page-supplied executable code. Ordinary page JS has
+no access to this lexical API or its dedicated extension messaging credentials.
+
+Complete minimal `main.mjs` (manifest params may be `{type:"object"}`):
+
+```js
+export async function run(ctx) {
+  const status = await ctx.browser.userScripts.status();
+  if (!status.available) return status; // One-time Chrome user setting.
+  const registration = await ctx.browser.userScripts.register({scripts:[{
+    id: "title", matches:["https://example.com/*"],
+    js: 'await act.notify(await act.call("label", {title:document.title}));'
+  }]});
+  const tab = await ctx.browser.openTab("https://example.com/");
+  try {
+    const value = await ctx.browser.userScripts.execute({tabId:tab.id,
+      code:'await act.storage.set("title", document.title); return await act.storage.get("title");'});
+    return {registration, value};
+  } finally {
+    await ctx.browser.userScripts.unregister({ids:["title"]});
+    await tab.close();
+  }
+}
+export async function label(ctx, args) { return "Page: " + args.title; }
+```
+
+Chrome's per-extension Allow User Scripts toggle is a one-time user-controlled
+browser setting. Setup card 4 opens 1Act's extension details in an inactive tab;
+the user switches to it and flips the toggle. 1Act never clicks it. While unavailable,
+the extension probes every 500 ms by registering/unregistering a no-op on a reserved
+`.invalid` URL. On availability it restores persisted registrations, sends daemon
+bridge event `userscripts_available`, and stops polling. Worker wake/bridge reconnect
+checks availability again. No per-skill approval or restart is introduced.
+
+This is independently written from public [Chrome userScripts documentation](https://developer.chrome.com/docs/extensions/reference/api/userScripts).
+The onboarding idea is shared by [ScriptCat](https://github.com/scriptscat/scriptcat)
+(GPL-3.0, ideas only, no code copied) and [Tampermonkey FAQ Q209](https://www.tampermonkey.net/faq.php#Q209).
+See [dynamic page scripts](dynamic-page-scripts.md) for the lower-level daemon client.
 
 ## Declarative page buttons
 
@@ -166,7 +261,8 @@ user-controlled; this feature does not reset or approve system security prompts.
 
 1. Integrate this branch, install npm dependencies and update the daemon code.
    Coordinate any production daemon restart and extension reload with other users;
-   this implementation session did neither. No native app changes are required.
+   this implementation session did neither. Build/sign and install the native app
+   for the fourth setup card during the coordinated upgrade.
 2. Load the merged extension once, connect to the intended daemon and confirm
    `1act doctor`. Keep an independent window-order observer running for native
    checks; use only 1Act, no native Codex CUA participation.

@@ -80,3 +80,14 @@ test('storage is isolated by skill and partial unregister revokes existing closu
   assert.equal(scripts.has('1act:one:b'), true);
   await assert.rejects(message('one', 'storage.get', { key: 'x' }), /sender/);
 });
+test('availability watcher probes registration, restores persisted scripts and notifies once',async()=>{
+ const {api,chrome,scripts}=fixture();
+ await api.register({skill:'demo',scripts:[{id:'a',matches,js:''}]});
+ const implementation=chrome.userScripts;scripts.clear();chrome.userScripts=undefined;
+ let notices=0;let notify;const available=new Promise(r=>notify=r);
+ const watcher=createUserScripts(chrome,{onAvailable:status=>{notices++;notify(status);}});
+ await watcher.watchAvailability();await watcher.watchAvailability();
+ chrome.userScripts=implementation;
+ assert.equal((await available).available,true);
+ assert.equal(scripts.size,1);assert.ok(scripts.has('1act:demo:a'));assert.equal(notices,1);
+});

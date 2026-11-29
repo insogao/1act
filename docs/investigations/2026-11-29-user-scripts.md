@@ -169,3 +169,63 @@ Because the command uses `&&`, `tests/verify.mjs` did not run. No second suite i
 was made. Syntax checks for extension modules and `git diff --check` passed. The mocked
 checks establish code behaviour, not live Chrome acceptance. No claim of a fully passing
 repository suite is made.
+
+## Acceptance follow-up: lifecycle, readiness and onboarding (2026-11-29)
+
+Base: `4efa59ae66b2818083d52584c44468bfc96651d6`, package 1.0.0,
+Node v25.8.2, branch `t3/dynamic-skill-browser-fixes`. This follow-up independently
+implements the register/unregister availability probe; ScriptCat (GPL-3.0) and
+Tampermonkey FAQ Q209 supplied the onboarding idea only. No source copied.
+
+Source-level causes: remove deleted the published directory while documentation
+called it unlink; skill help fell through to positional-name handling; tab handles
+omitted close; the navigation helper accepted initial complete about:blank. Added
+unlink (retains published state), optional published-version selection through
+CLI/daemon/cua/MCP, explicit tab close, command help, and document-pinned completion
+waiting. The guide now contains the full skill-facing userScripts contract.
+
+The extension probes registration on a reserved .invalid host every 500 ms while
+unavailable, restores persisted scripts, sends userscripts_available, then stops.
+The fourth native setup card uses daemon HTTP status and a dedicated extension RPC
+for an inactive chrome://extensions details tab. No shell open or toggle input is
+used by this new action. Existing Chrome installation actions were not exercised.
+
+Commands / expected / actual (each test command invoked once):
+
+- `npm test`: expected all pass; actual 48 passed / 6 failed. Five failures hit
+  absent playwright-core (CLI ZIP integration, MCP integration, example install,
+  presentation lifecycle, help subprocess test); the existing compact-registry test
+  also discovered a local hn-top dev skill. The new version/unlink/close, CLI option
+  forwarding, initial-about:blank/redirect readiness, HTTP setup/status, and polling
+  reconciliation tests passed. `tests/verify.mjs` was skipped by the command's &&.
+- `npm run test:ui`: expected nonactivating HUD regression pass; actual PASS for
+  zoom, immediate close, persistent dismissal and nonactivation. This fixture does
+  not verify the new setup card visually.
+- `swiftc -O -parse-as-library` over native/mac/Sources/*.swift with the same seven
+  frameworks as build-mac.mjs, output into a temporary directory: expected successful
+  compile; actual exit 0, no diagnostics. Did not invoke build:mac because it replaces
+  the production installed app. No application binary was launched by this compile.
+- `node --check` on modified CLI/bridge/extension entry points and
+  `git diff --check`: expected success, actual exit 0.
+
+Runtime attribution: Node unit/mocked extension tests and the isolated Swift HUD
+fixture only. No live 1Act CLI/MCP/extension browser actions and no Codex built-in
+CUA actions. No production app/daemon restart, extension reload or toggle change.
+
+Ledger update: mocked confidence is high for unlink/version selection/explicit
+close, readiness rejecting initial about:blank, and probe→restore→notify ordering.
+Native compile passed. CLI subprocess help coverage remains blocked by the missing
+dependency. Live Chrome readiness/redirect races, actual toggle discovery in a
+running worker, setup card layout, inactive details-tab creation and independent
+window-order observation remain pending; existing live items above remain open.
+
+Parent integration: install dependencies, isolate registry tests from local dev
+skills, then run the suite in the parent checkout. Coordinate one daemon/extension
+upgrade and native build/sign/install. With Chrome in the background, use card 4
+and an independent window-order observer; verify only an inactive details tab opens.
+Have the user flip Allow User Scripts, confirm automatic script restoration and
+userscripts_available without another restart/reload, and the fourth card becoming
+green. Repeat rapid owned openTab/evaluate on example.com and a redirect, check
+nonempty results, explicit close and automatic cleanup. Publish a disposable skill,
+edit its linked source, run both the live/default and --version paths, unlink and
+verify published state/data/source remain. Clean only disposable skills and tabs.

@@ -2,7 +2,7 @@ import { waitForPage } from './media/page-runtime.js';
 import { saveMedia, safeSubdir } from './media/blocks.js';
 const owned=new Map();
 export async function skillRpc(method,p,{cdp}) {
- if(method==='skillOpenTab') { const tab=await chrome.tabs.create({url:p.url,active:false});owned.set(tab.id,p.sites);try {await chrome.tabs.update(tab.id,{muted:true});await waitForPage(tab.id);await checkTab(tab.id,p.sites);return {tabId:tab.id};}catch(e){owned.delete(tab.id);await chrome.tabs.remove(tab.id).catch(()=>{});throw e;} }
+ if(method==='skillOpenTab') { const tab=await chrome.tabs.create({url:p.url,active:false});owned.set(tab.id,p.sites);try {await chrome.tabs.update(tab.id,{muted:true});await waitForPage(tab.id,{url:p.url,inspect:async()=>{const r=await cdp(tab.id,'Runtime.evaluate',{expression:'({url:location.href,readyState:document.readyState})',returnByValue:true});return r.result?.value;}});await checkTab(tab.id,p.sites);return {tabId:tab.id};}catch(e){owned.delete(tab.id);await chrome.tabs.remove(tab.id).catch(()=>{});throw e;} }
  if(method==='skillCloseTab'){if(owned.has(p.tabId)){owned.delete(p.tabId);await chrome.tabs.remove(p.tabId).catch(()=>{});}return {};}
  if(method==='skillTab') {await checkTab(p.tabId,p.sites);if(p.action==='evaluate') {const r=await cdp(p.tabId,'Runtime.evaluate',{expression:String(p.args[0]),returnByValue:true,awaitPromise:true});if(r.exceptionDetails)throw new Error('Skill page evaluation failed');return r.result?.value;}
  if(p.action==='getAXState')return cdp(p.tabId,'Accessibility.getFullAXTree',{});

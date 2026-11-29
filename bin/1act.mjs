@@ -358,12 +358,13 @@ async function main() {
   }
 
   if (cmd === 'skill') {
-    console.log(JSON.stringify(await skillCli(argv.slice(1), {unregister:async name=>{if(fs.existsSync(getSocketPath()))await sendDaemonRpc(getSocketPath(),'skill_unregister',{name});},run: async (name,args) => {
+    const result = await skillCli(argv.slice(1), {unregister:async name=>{if(fs.existsSync(getSocketPath()))await sendDaemonRpc(getSocketPath(),'skill_unregister',{name});},run: async (name,args,options) => {
       await ensureDaemonRunning();
-      const response=await sendDaemonRpc(getSocketPath(), 'skill_run', {name,args,callerPids:callerProcessChain()});
-      if(!response.ok)throw new Error(response.error || 'Skill failed');
+      const response=await sendDaemonRpc(getSocketPath(), 'skill_run', {name,args,...options,callerPids:callerProcessChain()});
+      if(!response.ok)throw new Error((response.error || 'Skill failed').split('\n')[0]);
       return response.result;
-    }}), null, 2));
+    }});
+    console.log(typeof result === 'string' ? result : JSON.stringify(result,null,2));
     return;
   }
 

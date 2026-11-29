@@ -51,5 +51,5 @@ export function createSkillRegistry(call, options = {}) {
 export const SKILL_META_TOOLS = [
   { name: 'skills_list', description: 'List compact built-in and user skill metadata; use skills_describe for details.', inputSchema: { type: 'object', properties: {}, additionalProperties: false } },
   { name: 'skills_describe', description: 'Describe one skill: parameters, result, mandatory policy, limits and example.', inputSchema: { type: 'object', properties: { name: { type: 'string' } }, required: ['name'], additionalProperties: false } },
-  { name: 'skills_run', description: 'Run one described skill through the same mandatory policy gates as cua.skills.run.', inputSchema: { type: 'object', properties: { name: { type: 'string' }, args: { type: 'object' } }, required: ['name'], additionalProperties: false } },
+  { name: 'skills_run', description: 'Run one described skill through the same mandatory policy gates as cua.skills.run.', inputSchema: { type: 'object', properties: { name: { type: 'string' }, args: { type: 'object' }, version: { type: 'string', description: 'Published user skill version, bypassing a dev link.' } }, required: ['name'], additionalProperties: false } },
 ];

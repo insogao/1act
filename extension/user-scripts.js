@@ -9,7 +9,7 @@ function codeSource(token, code, once = false) {
   if (typeof code !== 'string' || code.length > 1_000_000) throw Error('Invalid user script code');
   return `(async (act) => {\n${code}\n})(${worldSource(token)})`;
 }
-export function createUserScripts(chrome, { evaluate, request, userAgent = globalThis.navigator?.userAgent || '' } = {}) {
+export function createUserScripts(chrome, { evaluate, request, onAvailable = () => {}, userAgent = globalThis.navigator?.userAgent || '' } = {}) {
   let state; let loading; let queue = Promise.resolve();
   const serial = fn => { const p = queue.then(fn); queue = p.catch(() => {}); return p; };
   async function load() {
@@ -21,6 +21,25 @@ export function createUserScripts(chrome, { evaluate, request, userAgent = globa
     let enabled = false;
     try { await chrome.userScripts.getScripts(); enabled = true; } catch {}
     return { available: enabled, toggleEnabled: enabled, chromeVersion: /(?:Chrome|Chromium)\/(\d+)/.exec(userAgent)?.[1] || null, hint: enabled ? null : HINT };
+  }
+  let watchingAvailability = false;
+  async function watchAvailability() {
+    if (watchingAvailability) return;
+    watchingAvailability = true;
+    const probe = async () => {
+      try {
+        // Independently written capability probe; no page can match this reserved host.
+        const id = '1act-probe-' + crypto.randomUUID();
+        await chrome.userScripts.register([{ id, matches: ['https://1act-probe.invalid/*'], js: [{ code: '' }] }]);
+        await chrome.userScripts.unregister({ ids: [id] });
+        await serial(sync);
+        await onAvailable(await status());
+        watchingAvailability = false;
+        return;
+      } catch {}
+      setTimeout(probe, 500);
+    };
+    setTimeout(probe, 500);
   }
   async function requireAPI() { if (!(await status()).available) throw Error(HINT); }
   function fresh(skill) {
@@ -47,6 +66,7 @@ export function createUserScripts(chrome, { evaluate, request, userAgent = globa
   }
   return {
     status,
+    watchAvailability,
     reconcile: () => serial(sync),
     register: params => serial(async () => {
       await requireAPI(); await load();

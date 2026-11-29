@@ -47,3 +47,8 @@ return `{fallback:'cdp',result}` through 1Act's debugger transport; this fallbac
 DOM access without `act`. Other failures propagate. Full API details, evidence, Store policy
 notes, limitations and parent live-test steps are in
 [the investigation](investigations/2026-11-29-user-scripts.md).
+
+The skill-facing input/return contracts and a complete `main.mjs` example are in
+[dynamic skills](dynamic-skills.md#browser-userscripts-contract). Setup card 4 opens
+the extension details in a background tab; after the user enables the toggle,
+the extension restores persisted scripts automatically and notifies the daemon.

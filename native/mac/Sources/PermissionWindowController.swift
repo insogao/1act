@@ -390,11 +390,13 @@ private final class PermissionCardView: NSView {
 final class PermissionWindowController: NSObject, NSWindowDelegate {
   private var window: NSWindow?
   private let progressPill = NSView()
-  private let progressLabel = NSTextField(labelWithString: "0 / 3 已就绪")
+  private let progressLabel = NSTextField(labelWithString: "0 / 4 已就绪")
 
   private var accessibilityCard: PermissionCardView?
   private var screenCard: PermissionCardView?
   private var chromeCard: PermissionCardView?
+  private var userScriptsCard: PermissionCardView?
+  private var userScriptsAvailable = false
 
   private var pollTimer: Timer?
   let settingsGuide = SystemSettingsGuide()
@@ -500,7 +502,7 @@ final class PermissionWindowController: NSObject, NSWindowDelegate {
 
   private func buildWindow() {
     let win = NSWindow(
-      contentRect: NSRect(x: 0, y: 0, width: 536, height: 600),
+      contentRect: NSRect(x: 0, y: 0, width: 536, height: 710),
       styleMask: [.titled, .closable, .miniaturizable],
       backing: .buffered,
       defer: false
@@ -508,10 +510,10 @@ final class PermissionWindowController: NSObject, NSWindowDelegate {
     win.title = "1Act 权限与连接设置"
     win.isReleasedWhenClosed = false
     win.delegate = self
-    win.minSize = NSSize(width: 536, height: 590)
-    win.maxSize = NSSize(width: 536, height: 680)
+    win.minSize = NSSize(width: 536, height: 700)
+    win.maxSize = NSSize(width: 536, height: 800)
 
-    let root = NSView(frame: NSRect(x: 0, y: 0, width: 536, height: 600))
+    let root = NSView(frame: NSRect(x: 0, y: 0, width: 536, height: 710))
     win.contentView = root
 
     // MARK: Header
@@ -632,7 +634,18 @@ final class PermissionWindowController: NSObject, NSWindowDelegate {
     screenCard = card2
     chromeCard = card3
 
-    for card in [card1, card2, card3] {
+    let card4 = PermissionCardView(
+      title: "4. Chrome: Allow User Scripts",
+      description: "在 1Act 扩展详情页手动开启「Allow User Scripts」，开启后自动恢复页面脚本。",
+      pendingActionTitle: "打开详情页",
+      grantedActionTitle: "查看详情页",
+      pendingStatusText: "待开启",
+      grantedStatusText: "已开启 ✓",
+      onPrimaryAction: { [weak self] in self?.handleUserScriptsSetup() }
+    )
+    userScriptsCard = card4
+
+    for card in [card1, card2, card3, card4] {
       cardsStack.addArrangedSubview(card)
       card.widthAnchor.constraint(equalTo: cardsStack.widthAnchor).isActive = true
     }
@@ -789,6 +802,8 @@ final class PermissionWindowController: NSObject, NSWindowDelegate {
       screenCard?.applyState(.pending)
     }
 
+    userScriptsCard?.applyState(userScriptsAvailable ? .granted : .pending)
+
     // Card 3: Chrome Extension
     applyChromeCardState(status: lastBridgeStatus, forceShowFailure: forceShowFailures)
     updateProgressBadge(axGranted: axGranted, screenGranted: screenGranted && screenCaptureValidated, chromeConnected: lastBridgeStatus == .connected)
@@ -855,25 +870,25 @@ final class PermissionWindowController: NSObject, NSWindowDelegate {
 
   private func updateProgressBadge(axGranted: Bool, screenGranted: Bool, chromeConnected: Bool) {
     let coreReady = (axGranted ? 1 : 0) + (screenGranted ? 1 : 0)
-    let readyCount = coreReady + (chromeConnected ? 1 : 0)
+    let readyCount = coreReady + (chromeConnected ? 1 : 0) + (userScriptsAvailable ? 1 : 0)
 
-    if readyCount == 3 {
-      progressLabel.stringValue = "3 / 3 全部就绪 ✓"
+    if readyCount == 4 {
+      progressLabel.stringValue = "4 / 4 全部就绪 ✓"
       progressLabel.textColor = .systemGreen
       progressPill.layer?.backgroundColor = NSColor.systemGreen.withAlphaComponent(0.14).cgColor
       progressPill.layer?.borderColor = NSColor.systemGreen.withAlphaComponent(0.55).cgColor
     } else if axGranted && screenGranted && chromeSkippedForAI {
-      progressLabel.stringValue = "2 / 3 · 等待扩展连接"
+      progressLabel.stringValue = "2 / 4 · 等待扩展连接"
       progressLabel.textColor = .secondaryLabelColor
       progressPill.layer?.backgroundColor = NSColor.quaternaryLabelColor.cgColor
       progressPill.layer?.borderColor = NSColor.separatorColor.cgColor
     } else if chromeSkippedForAI {
-      progressLabel.stringValue = "\(coreReady) / 3 · 等待扩展连接"
+      progressLabel.stringValue = "\(coreReady) / 4 · 等待扩展连接"
       progressLabel.textColor = .systemOrange
       progressPill.layer?.backgroundColor = NSColor.systemOrange.withAlphaComponent(0.12).cgColor
       progressPill.layer?.borderColor = NSColor.systemOrange.withAlphaComponent(0.45).cgColor
     } else {
-      progressLabel.stringValue = "\(readyCount) / 3 已就绪"
+      progressLabel.stringValue = "\(readyCount) / 4 已就绪"
       progressLabel.textColor = .systemOrange
       progressPill.layer?.backgroundColor = NSColor.systemOrange.withAlphaComponent(0.12).cgColor
       progressPill.layer?.borderColor = NSColor.systemOrange.withAlphaComponent(0.45).cgColor
@@ -890,6 +905,8 @@ final class PermissionWindowController: NSObject, NSWindowDelegate {
     req.timeoutInterval = 0.65
 
     let task = probeSession.dataTask(with: req) { [weak self] data, response, error in
+      let object = data.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+      let scriptsAvailable = (object?["userScripts"] as? [String: Any])?["available"] as? Bool ?? false
       let status: ExtensionBridgeStatus
       if error != nil || (response as? HTTPURLResponse)?.statusCode != 200 {
         status = .bridgeUnreachable
@@ -905,6 +922,8 @@ final class PermissionWindowController: NSObject, NSWindowDelegate {
         guard let self = self else { return }
         self.bridgeProbeInFlight = false
         self.lastBridgeStatus = status
+        self.userScriptsAvailable = status == .connected && scriptsAvailable
+        self.userScriptsCard?.applyState(self.userScriptsAvailable ? .granted : .pending)
 
         if failIfBridgeUnreachable && !self.chromeSkippedForAI && status == .bridgeUnreachable {
           self.chromeInProgress = false
@@ -923,6 +942,26 @@ final class PermissionWindowController: NSObject, NSWindowDelegate {
   }
 
   // MARK: Card & Footer Actions
+
+  private func handleUserScriptsSetup() {
+    guard let base = URL(string: bridgeUrl),
+          let url = URL(string: "/user-scripts/setup", relativeTo: base) else { return }
+    var request = URLRequest(url: url)
+    request.httpMethod = "POST"
+    request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+    request.httpBody = Data("{}".utf8)
+    request.timeoutInterval = 5
+    probeSession.dataTask(with: request) { [weak self] _, response, error in
+      Task { @MainActor [weak self] in
+        guard let self = self else { return }
+        if error != nil || (response as? HTTPURLResponse)?.statusCode != 200 {
+          self.userScriptsCard?.applyState(.failed("请先连接 Chrome 扩展，再打开详情页。"))
+        } else {
+          self.userScriptsCard?.applyState(.inProgress(status: "等待开启…", message: "详情页已在 Chrome 后台打开。请手动切换到该页并开启 Allow User Scripts。"))
+        }
+      }
+    }.resume()
+  }
 
   private func handleRequestAccessibility() {
     axExplicitlyFailed = false

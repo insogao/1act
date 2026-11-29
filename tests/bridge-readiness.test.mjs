@@ -54,3 +54,17 @@ test("large screenshot replies survive WebSocket continuation frames", async () 
     assert.deepEqual(await response, { data: expected, format: "png" });
   } finally { socket.destroy(); bridge.close(); }
 });
+
+test('setup status and background details action use extension RPC with no web-origin mutation',async()=>{
+ const bridge=new ChromeExtensionBridge({port:0,watch:false});bridge.start();await once(bridge.server,'listening');
+ const calls=[];bridge.extensionInfo={extensionId:'test'};bridge.clientSocket={destroyed:false,destroy(){}};
+ bridge.call=async method=>{calls.push(method);return method==='userScriptsStatus'?{available:true,toggleEnabled:true,chromeVersion:'158',hint:null}:{tabId:12};};
+ const base=`http://127.0.0.1:${bridge.port}`;
+ try{
+ const status=await (await fetch(base)).json();assert.equal(status.userScripts.available,true);
+ assert.equal((await fetch(base+'/user-scripts/setup',{method:'POST',headers:{'Content-Type':'application/json','Origin':'https://example.com'},body:'{}'})).status,403);
+ const response=await fetch(base+'/user-scripts/setup',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});
+ assert.deepEqual(await response.json(),{tabId:12});assert.deepEqual(calls,['userScriptsStatus','userScriptsOpenSettings']);
+ bridge._handleMessage(JSON.stringify({event:'userscripts_available',data:{available:true}}));assert.equal(bridge.extensionInfo.userScripts.available,true);
+ }finally{bridge.close();}
+});

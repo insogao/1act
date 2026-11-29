@@ -48,3 +48,16 @@ test('linked arbitrary source paths, cancellation and timeout',async()=>{
  const controller=new AbortController();controller.abort();await assert.rejects(s.run('demo',{}, {signal:controller.signal}),/canceled/);
  }finally{fs.rmSync(runtimeDir,{recursive:true,force:true});}
 });
+test('unlink preserves published versions; explicit version bypasses live source; close releases owned tab',async()=>{
+ const runtimeDir=fs.mkdtempSync(path.join(os.tmpdir(),'1act-unlink-'));
+ try {
+ const calls=[];const s=new UserSkills({runtimeDir,call:async(method,args)=>{calls.push([method,args]);return {tabId:42};}});
+ const dir=fixture(s.devDirectory);s.link(dir);s.install(dir);
+ fs.writeFileSync(path.join(dir,'main.mjs'),'export async function run(ctx){const t=await ctx.browser.openTab("https://example.com");await t.close();return 2;}');
+ assert.equal(await s.run('demo',{}, {version:'1.0.0'}),1);
+ assert.equal(await s.run('demo'),2);assert.equal(calls.filter(([m])=>m==='skillCloseTab').length,1);
+ s.unlink('demo');assert.equal(s.describe('demo').kind,'installed');assert.equal(await s.run('demo'),1);
+ assert.ok(fs.existsSync(path.join(dir,'main.mjs')));assert.equal(s.versions('demo').active,'1.0.0');
+ s.remove('demo');assert.deepEqual(s.list(),[]);assert.ok(fs.existsSync(dir));
+ }finally{fs.rmSync(runtimeDir,{recursive:true,force:true});}
+});

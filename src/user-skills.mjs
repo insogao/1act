@@ -41,20 +41,22 @@ export class UserSkills {
  writeLinks(links){fs.mkdirSync(this.root,{recursive:true});fs.writeFileSync(this.linksFile,JSON.stringify(links,null,2));}
  roots(){return [this.devDirectory];}
  link(directory){directory=fs.realpathSync(directory);const m=validateManifest(JSON.parse(fs.readFileSync(path.join(directory,'skill.json'),'utf8')));this.readDirectory(directory,m.name);const links=this.links();links[m.name]={path:directory,paused:false};this.writeLinks(links);return this.describe(m.name);}
- locate(name){
+ locate(name,version){
  if(!validName(name))throw Error('Unknown skill: invalid or reserved skill name');
  const link=this.links()[name];const dir=link?.path || path.join(this.devDirectory,name);
- if(!link?.removed&&fs.existsSync(path.join(dir,'skill.json')))return {directory:fs.realpathSync(dir),workspace:fs.realpathSync(dir),kind:'dev',paused:!!link?.paused,origin:{thirdParty:false,source:dir}};
+ if(version===undefined&&!link?.removed&&fs.existsSync(path.join(dir,'skill.json')))return {directory:fs.realpathSync(dir),workspace:fs.realpathSync(dir),kind:'dev',paused:!!link?.paused,origin:{thirdParty:false,source:dir}};
  let state;try{state=this.state(name);}catch{throw Error('Unknown skill: '+name);}
- return {...state,directory:path.join(this.directory,name,'versions',state.active),workspace:path.join(this.root,'data','skills',name),kind:'installed'};
+ if(version!==undefined&&!Object.hasOwn(state.versions,version))throw Error('Unknown installed version: '+version);
+ const active=version ?? state.active;
+ return {...state,active,origin:state.versions[active].origin,directory:path.join(this.directory,name,'versions',active),workspace:path.join(this.root,'data','skills',name),kind:'installed'};
  }
  readDirectory(dir,name){
  const files={},hash=crypto.createHash('sha256'),locks={};let size=0;
  const walk=(folder,prefix='')=>{if(fs.lstatSync(folder).isSymbolicLink())throw Error('Package symlinks unsupported');for(const n of fs.readdirSync(folder).sort()){const f=path.join(folder,n),rel=prefix+n,stat=fs.lstatSync(f);if(stat.isSymbolicLink()||(!stat.isFile()&&!stat.isDirectory()))throw Error('Package must contain regular files');if(stat.isDirectory())walk(f,rel+'/');else{size+=stat.size;const data=fs.readFileSync(f);files[rel]=data.toString('utf8');locks[rel]=crypto.createHash('sha256').update(data).digest('hex');hash.update(JSON.stringify([rel,data.toString('base64')]));}}};walk(dir);
  const manifest=validateManifest(JSON.parse(files['skill.json']));if(manifest.name!==name)throw Error('Skill directory/name mismatch');if(!(manifest.entry in files))throw Error('Missing entry');return {manifest,files,locks,hash:hash.digest('hex')};
  }
- snapshot(name){const location=this.locate(name);return {...this.readDirectory(location.directory,name),location};}
- describe(name){const s=this.snapshot(name),l=s.location,lock=l.versions?.[l.active];return {...s.manifest,...l,source:'user',hash:s.hash,files:Object.keys(s.files),status:l.paused?'disabled':'ready',integrity:l.kind==='dev'?'live':lock?.hash===s.hash?'unchanged':'modified since install'};}
+ snapshot(name,version){const location=this.locate(name,version);return {...this.readDirectory(location.directory,name),location};}
+ describe(name,version){const s=this.snapshot(name,version),l=s.location,lock=l.versions?.[l.active];return {...s.manifest,...l,source:'user',hash:s.hash,files:Object.keys(s.files),status:l.paused?'disabled':'ready',integrity:l.kind==='dev'?'live':lock?.hash===s.hash?'unchanged':'modified since install'};}
  list(){const names=new Set(Object.keys(this.links()));for(const dir of [this.devDirectory,this.directory])if(fs.existsSync(dir))for(const n of fs.readdirSync(dir))if(validName(n))names.add(n);return [...names].filter(n=>!this.links()[n]?.removed||fs.existsSync(path.join(this.directory,n,'state.json'))).flatMap(n=>{try{return [this.describe(n)];}catch(error){return [{name:n,source:'user',status:'invalid',error:error.message}];}});}
  state(name){if(!validName(name))throw Error('Invalid name');return JSON.parse(fs.readFileSync(path.join(this.directory,name,'state.json'),'utf8'));}
  writeState(name,state){fs.mkdirSync(path.join(this.directory,name),{recursive:true});const file=path.join(this.directory,name,'state.json'),tmp=file+'.'+crypto.randomUUID();fs.writeFileSync(tmp,JSON.stringify(state,null,2));fs.renameSync(tmp,file);}
@@ -71,11 +73,12 @@ export class UserSkills {
  setStatus(name,status){if(status==='disabled')this.queueUnregister(name);const l=this.locate(name);if(l.kind==='dev'){const links=this.links();links[name]={path:l.directory,paused:status==='disabled'};this.writeLinks(links);}else{const state=this.state(name);state.paused=status==='disabled';this.writeState(name,state);}return this.describe(name);}
  versions(name){const state=this.state(name);return {active:state.active,versions:state.versions};}
  rollback(name,version){const state=this.state(name),versions=Object.keys(state.versions);version ||= versions[versions.indexOf(state.active)-1];if(!state.versions[version])throw Error('Unknown installed version');state.active=version;state.origin=state.versions[version].origin;this.writeState(name,state);const snap=this.readDirectory(path.join(this.directory,name,'versions',version),name);return {name,active:version,integrity:snap.hash===state.versions[version].hash?'unchanged':'modified since install'};}
+ unlink(name){if(!validName(name))throw Error('Invalid name');this.queueUnregister(name);const links=this.links();const source=links[name]?.path || path.join(this.devDirectory,name);links[name]={path:source,removed:true};this.writeLinks(links);return {unlinked:name,devSourceKept:true};}
  remove(name,{purge=false}={}){if(!validName(name))throw Error('Invalid name');this.queueUnregister(name);const links=this.links();const source=links[name]?.path || path.join(this.devDirectory,name);links[name]={path:source,removed:true};this.writeLinks(links);fs.rmSync(path.join(this.directory,name),{recursive:true,force:true});if(purge)fs.rmSync(path.join(this.root,'data','skills',name),{recursive:true,force:true});return {removed:name,dataKept:!purge,devSourceKept:true};}
  log(name,event){const file=path.join(this.root,'logs','skills',name+'.jsonl');fs.mkdirSync(path.dirname(file),{recursive:true});fs.appendFileSync(file,JSON.stringify({time:new Date().toISOString(),...event})+'\n');}
  async run(name,args={},options={}){
  const started=Date.now(),runId=crypto.randomUUID();let meta;
- try{meta=this.describe(name);if(meta.status!=='ready')throw Error(`Skill ${name} is ${meta.status}; resume it before running`);validateArgs(args,meta.params);}catch(error){if(validName(name))this.log(name,{event:'error',runId,error:error.message});throw error;}
+ try{meta=this.describe(name,options.version);if(meta.status!=='ready')throw Error(`Skill ${name} is ${meta.status}; resume it before running`);validateArgs(args,meta.params);}catch(error){if(validName(name))this.log(name,{event:'error',runId,error:error.message});throw error;}
  const operation=args.$operation || 'run';if(!/^[A-Za-z][\w]*$/.test(operation))throw Error('Invalid operation');
  const tabs=new Set(),abort=new AbortController();let live=true;const timers=new Set();
  const dataDir=path.join(this.root,'data','skills',name);fs.mkdirSync(dataDir,{recursive:true});fs.mkdirSync(meta.workspace,{recursive:true});
@@ -94,6 +97,7 @@ export class UserSkills {
  if(method==='ui.notify'||method==='ui.preview'){if(this.uiCall)return this.uiCall(method,a,{callerPids:options.callerPids});this.log(name,{event:method,runId,value:a[0]});return {logged:true};}
  if(method==='schedule.wait'){const ms=Number(a[0]);if(!Number.isFinite(ms)||ms<0||ms>120000)throw Error('Invalid timer');return new Promise(resolve=>{const timer=setTimeout(()=>{timers.delete(timer);resolve({elapsed:ms});},ms);timers.add(timer);});}
  if(method==='events.page'){if(!tabs.has(a[0]))throw Error('Tab not owned');return this.call('skillTab',{tabId:a[0],action:'evaluate',args:['({url:location.href,readyState:document.readyState})']});}
+ if(method==='tab.close'){if(!tabs.has(a[0]))throw Error('Tab not owned');await this.call('skillCloseTab',{tabId:a[0]});tabs.delete(a[0]);return {};}
  if(method.startsWith('tab.')){if(!tabs.has(a[0]))throw Error('Tab not owned');return this.call('skillTab',{tabId:a[0],action:method.slice(4),args:a.slice(1)});}
  throw Error('Unknown convenience API: '+method);
  };

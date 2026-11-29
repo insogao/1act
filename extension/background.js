@@ -43,6 +43,7 @@ const cursorWaiters = new Map(); // moveSequence -> { resolve, timer }
 // User-script requests use correlated events; only the daemon broker supplies replies.
 const userScriptReplies = new Map();
 const userScripts = createUserScripts(chrome, {
+  onAvailable: status => sendWsEvent("userscripts_available", status),
   request: data => new Promise((resolve, reject) => {
     if (!ws || ws.readyState !== WebSocket.OPEN) { reject(new Error("Skill broker disconnected")); return; }
     const requestId = crypto.randomUUID();
@@ -71,7 +72,7 @@ chrome.runtime.onUserScriptMessage?.addListener((msg, sender, sendResponse) => {
   return true;
 });
 // Registrations survive worker suspension; reload/update clears them. Restore desired state.
-void userScripts.reconcile().catch(() => {}); // Toggle-off is surfaced by status/register RPCs.
+void userScripts.reconcile().catch(() => userScripts.watchAvailability());
 
 // Track observed tabs (active tab in a focused normal window)
 let focusedWindowId = chrome.windows.WINDOW_ID_NONE;
@@ -301,7 +302,15 @@ async function handleRpc(method, params = {}) {
   if(method==='skillButtonSpecs'){await chrome.storage.local.set({skillButtonSpecs:params.specs});return {};}
   if(method==='skillButtonResult'){const p=skillButtonPending.get(params.id);if(p){clearTimeout(p.timer);skillButtonPending.delete(params.id);p.reply(params.error?{ok:false,error:params.error}:{ok:true,result:params.result});}return {};}
   switch (method) {
-    case "userScriptsStatus": return userScripts.status();
+    case "userScriptsStatus": {
+      const status = await userScripts.status();
+      if (!status.available) void userScripts.watchAvailability();
+      return status;
+    }
+    case "userScriptsOpenSettings": {
+      const tab = await chrome.tabs.create({url: `chrome://extensions/?id=${chrome.runtime.id}`, active: false});
+      return {tabId: tab.id};
+    }
     case "userScriptsRegister": return userScripts.register(params);
     case "userScriptsUnregister": return userScripts.unregister(params);
     case "userScriptsExecute": return userScripts.execute(params);
@@ -630,6 +639,7 @@ function connectBridge() {
     ws = new WebSocket(BRIDGE_URL);
     ws.onopen = () => {
       fastReconnectAttempts = 0;
+      void userScripts.status().then(status => {sendWsEvent("userscripts_status",status);if(!status.available)void userScripts.watchAvailability();});
       ws.send(
         JSON.stringify({
           event: "hello",
@@ -702,7 +712,7 @@ function scheduleReconnect() {
 
 chrome.alarms.create("oneact-keepalive", { periodInMinutes: 0.4 });
 chrome.alarms.onAlarm.addListener((alarm) => {
-  if (alarm.name === "oneact-keepalive") { connectBridge(); void userScripts.reconcile().catch(() => {}); }
+  if (alarm.name === "oneact-keepalive") { connectBridge(); void userScripts.reconcile().catch(() => userScripts.watchAvailability()); }
 });
 
 refreshObservedState();

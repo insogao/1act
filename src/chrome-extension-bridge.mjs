@@ -201,13 +201,28 @@ export class ChromeExtensionBridge {
 
   start() {
     if (this.server) return;
-    const server = http.createServer((_req, res) => {
+    const server = http.createServer(async (_req, res) => {
+      if (_req.url === '/user-scripts/setup') {
+        if (_req.method !== 'POST' || _req.headers.origin || _req.headers['content-type'] !== 'application/json') {
+          res.writeHead(403); res.end(); return;
+        }
+        try {
+          const result = await this.call('userScriptsOpenSettings');
+          res.writeHead(200, {'content-type':'application/json'});res.end(JSON.stringify(result));
+        } catch (error) { res.writeHead(503); res.end(JSON.stringify({error:error.message})); }
+        return;
+      }
+      let userScripts = null;
+      if (this.isConnected) {
+        try { userScripts = await this.call('userScriptsStatus', {}, {timeoutMs: 500}); } catch {}
+      }
       res.writeHead(200, { "content-type": "application/json" });
       res.end(
         JSON.stringify({
           ok: true,
           connected: this.isConnected,
           extension: this.extensionInfo,
+          userScripts,
           extensionDir: this.extensionDir,
           bridgeUrl: this.bridgeUrl,
         })
@@ -313,6 +328,9 @@ export class ChromeExtensionBridge {
       if (msg.event === "hello") {
         this.extensionInfo = msg.data || {};
         for (const waiter of [...this._helloWaiters]) waiter(true);
+      }
+      if (['userscripts_available','userscripts_status'].includes(msg.event) && this.extensionInfo) {
+        this.extensionInfo.userScripts = msg.data;
       }
       for (const fn of this.eventListeners) {
         try {

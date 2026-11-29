@@ -2,7 +2,7 @@
 import { pathToFileURL } from 'node:url';
 let seq=0;const pending=new Map();
 const rpc=(method,args)=>new Promise((resolve,reject)=>{const id=++seq;pending.set(id,{resolve,reject});process.send({type:'rpc',id,method,args});});
-const tab=id=>({id,evaluate:expr=>rpc('tab.evaluate',[id,typeof expr==='function'?'('+expr.toString()+')()':expr]),getAXState:()=>rpc('tab.getAXState',[id]),click:selector=>rpc('tab.click',[id,selector])});
+const tab=id=>({id,close:()=>rpc('tab.close',[id]),evaluate:expr=>rpc('tab.evaluate',[id,typeof expr==='function'?'('+expr.toString()+')()':expr]),getAXState:()=>rpc('tab.getAXState',[id]),click:selector=>rpc('tab.click',[id,selector])});
 const app=id=>Object.fromEntries(['getAXState','getScreenshot','click','drag','scroll','pressKey','typeText','paste','setValue','selectText'].map(method=>[method,(...args)=>rpc('computer.call',[id,method,args])]));
 const ctx={log:(...args)=>rpc('log',args),fetch:(...args)=>rpc('fetch',args),browser:{openTab:async url=>tab((await rpc('browser.openTab',[url])).tabId),userScripts:Object.fromEntries(['Register','Unregister','Execute','Status'].map(k=>[k.toLowerCase(),args=>rpc('browser.userScripts'+k,[args])]))},computer:{getApp:app},media:Object.fromEntries(['fetchJson','pageJson','selectBestVariant','save'].map(k=>[k,(...a)=>rpc('media.'+k,a)])),downloads:{save:args=>rpc('downloads.save',[args])},storage:{get:key=>rpc('storage.get',[key]),set:(key,value)=>rpc('storage.set',[key,value])},ui:{notify:message=>rpc('ui.notify',[message]),preview:card=>rpc('ui.preview',[card])},schedule:{wait:ms=>rpc('schedule.wait',[ms])},events:{page:tab=>rpc('events.page',[typeof tab==='number'?tab:tab.id])}};
 let started=false;
