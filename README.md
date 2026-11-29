@@ -2,7 +2,7 @@
 
 面向 macOS 的 Computer Use / Browser Use 实验运行时：签名的本地原生服务、持久化 JavaScript REPL、CLI、MCP 和连接用户 Chrome 的 MV3 扩展。
 
-目前仍是开发版本。目标是全程后台操作与宿主内预览；**尚未达到与 Codex 完全一致的程度**。当前归档：[2026年11月29日快照及待复查项](docs/investigations/ARCHIVE_2026-11-29.md)。实现分析及边界见 [源码调查记录](docs/codex-computer-use-analysis.md)；复现命令、证据和开放问题见 [调查档案](docs/investigations/2026-11-29-computer-browser-use.md)。
+目前仍是开发版本。目标是全程后台操作与宿主内预览；**尚未达到与 Codex 完全一致的程度**。当前归档：[2026年11月29日快照及待复查项](docs/investigations/ARCHIVE_2026-11-29.md)。复现命令、证据和开放问题见 [调查档案](docs/investigations/2026-11-29-computer-browser-use.md)。
 
 ## 开发与启动
 
