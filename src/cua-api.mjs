@@ -43,10 +43,32 @@ export function createCuaApi({
   const browserGeometry=async(tab,target)=>{
     const res=await tab.cdp('Runtime.evaluate',{expression:'JSON.stringify({x:screenX,y:screenY,ow:outerWidth,oh:outerHeight,iw:innerWidth,ih:innerHeight,dpr:devicePixelRatio,visible:document.visibilityState})',returnByValue:true});
     const g=JSON.parse(res.result.value);
-    const meta=await tab._tabMeta();
+    // Bind the tab's Chrome window to a macOS window: same frame, and the macOS window title is
+    // the title of the tab that window shows. A recording must show this tab, not another one.
+    const info=await tab.bridge.call('getTabWindow',{sessionId:tab.sessionId,providerTabId:tab.providerTabId});
     const apps=await macClient.listApps();
-    const windows=(apps.find(a=>a.id==='com.google.Chrome')?.windows||[]).filter(w=>w.title===meta.title && Math.abs(w.bounds.X-g.x)<4 && Math.abs(w.bounds.Y-g.y)<4 && Math.abs(w.bounds.Width-g.ow)<4 && Math.abs(w.bounds.Height-g.oh)<4);
-    if(windows.length!==1) throw new Error('Cannot uniquely bind browser window for recording');
+    const near=(a,b)=>Math.abs(Number(a||0)-Number(b||0))<4;
+    const framed=(apps.find(a=>a.id==='com.google.Chrome')?.windows||[]).filter(w=>near(w.bounds.X,info.bounds.left)&&near(w.bounds.Y,info.bounds.top)&&near(w.bounds.Width,info.bounds.width)&&near(w.bounds.Height,info.bounds.height));
+    let windows=framed.length>1?framed.filter(w=>w.title===info.activeTitle):framed;
+    if(windows.length===1) tab._recordingWindowId=windows[0].id;
+    else if(tab._recordingWindowId && framed.some(w=>w.id===tab._recordingWindowId)) windows=framed.filter(w=>w.id===tab._recordingWindowId);
+    else if(framed.length>1 && info.tabActive) {
+      // Several identical windows show the same title: tag our tab's title briefly, find that window, restore.
+      const marker=`⟨1act-${Math.random().toString(36).slice(2,8)}⟩`;
+      await tab.cdp('Runtime.evaluate',{expression:`window.__oneActTitle=document.title;document.title=document.title+' ${marker}';`});
+      try {
+        for(let i=0;i<10&&windows.length!==1;i++) {
+          await new Promise(r=>setTimeout(r,150));
+          const again=(await macClient.listApps()).find(a=>a.id==='com.google.Chrome')?.windows||[];
+          windows=again.filter(w=>String(w.title||'').includes(marker));
+        }
+      } finally {
+        await tab.cdp('Runtime.evaluate',{expression:`if(window.__oneActTitle!==undefined){document.title=window.__oneActTitle;delete window.__oneActTitle;}`}).catch(()=>{});
+      }
+      if(windows.length===1) { tab._recordingWindowId=windows[0].id; windows=framed.filter(w=>w.id===tab._recordingWindowId); }
+    }
+    if(windows.length!==1) throw new Error(`Cannot uniquely bind browser window for recording (${framed.length} Chrome windows with this frame, ${windows.length} with title "${info.activeTitle}")`);
+    if(!info.tabActive) throw new Error('Recording target tab is not the visible tab of its window; call recording.start again so 1Act can give it its own window');
     const w=windows[0], b=w.bounds;
     const frame={x:Number(b.X),y:Number(b.Y),width:Number(b.Width),height:Number(b.Height)};
     let point,elementBounds,entry;
@@ -326,7 +348,12 @@ export function createCuaApi({
         const descriptor=targets.get(target);
         if(!descriptor) throw new Error('recording.start requires a bound 1Act tab or app');
         await descriptor.prepare?.();
-        const geometry=await descriptor.geometry();
+        // A freshly created recording window can take a moment to appear in the macOS window list.
+        let geometry;
+        for(let attempt=0;;attempt++) {
+          try { geometry=await descriptor.geometry(); break; }
+          catch(error) { if(attempt>=8||!/uniquely bind/.test(error.message)) throw error; await new Promise(r=>setTimeout(r,250)); }
+        }
         if(geometry.visible && geometry.visible!=='visible') throw new Error('Recording requires the selected tab in its background window');
         outputDir ||= path.join(runtimeDir || screenshotDir,'recordings',String(Date.now()));
         fs.mkdirSync(outputDir,{recursive:true,mode:0o700});

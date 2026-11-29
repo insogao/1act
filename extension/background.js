@@ -312,7 +312,7 @@ async function handleRpc(method, params = {}) {
   await leases.ready;
   const sessionId = params.sessionId || "default";
   await leases.touch(sessionId, params.turnIdleMinutes);
-  if (params.providerTabId != null && !["claimTab", "getTabMeta"].includes(method)) {
+  if (params.providerTabId != null && !["claimTab", "getTabMeta", "getTabWindow"].includes(method)) {
     leases.assert(Number(params.providerTabId), sessionId);
   }
   if (['skillOpenTab','skillCloseTab','skillTab','skillSave'].includes(method)) return skillRpc(method,params,{cdp:cdpSend});
@@ -419,11 +419,45 @@ async function handleRpc(method, params = {}) {
       return {ok:true};
     }
     case "selectRecordingTab": {
+      // Recording captures a whole window, i.e. whatever tab that window shows. Never switch the
+      // user's visible tab: if the agent tab shares a window with other tabs, move it into its own
+      // unfocused window (same size/position) and record that one.
       const tab = await chrome.tabs.get(Number(params.providerTabId));
-      const window = await chrome.windows.get(tab.windowId);
-      if(window.state === 'minimized') throw new Error('Recording target is minimized; refusing restore');
-      await chrome.tabs.update(tab.id, { active: true });
-      return {ok:true};
+      let window = await chrome.windows.get(tab.windowId, { populate: true });
+      if (window.state === 'minimized') throw new Error('Recording target is minimized; refusing restore');
+      let movedToOwnWindow = false;
+      if ((window.tabs || []).length > 1) {
+        const groupTitle = tab.groupId !== chrome.tabGroups.TAB_GROUP_ID_NONE
+          ? (await chrome.tabGroups.get(tab.groupId).catch(() => null))?.title : null;
+        window = await chrome.windows.create({
+          tabId: tab.id, focused: false, state: 'normal',
+          left: window.left, top: window.top, width: window.width, height: window.height,
+        });
+        movedToOwnWindow = true;
+        if (groupTitle) {
+          const groupId = await chrome.tabs.group({ tabIds: [tab.id], createProperties: { windowId: window.id } }).catch(() => null);
+          if (groupId != null) await chrome.tabGroups.update(groupId, { title: groupTitle }).catch(() => {});
+        }
+        window = await chrome.windows.get(window.id, { populate: true });
+      } else if (!tab.active) {
+        await chrome.tabs.update(tab.id, { active: true });
+      }
+      const fresh = await chrome.tabs.get(tab.id);
+      return {
+        ok: true, movedToOwnWindow, windowId: window.id,
+        bounds: { left: window.left, top: window.top, width: window.width, height: window.height },
+        title: fresh.title || '',
+      };
+    }
+    case "getTabWindow": {
+      const tab = await chrome.tabs.get(Number(params.providerTabId));
+      const window = await chrome.windows.get(tab.windowId, { populate: true });
+      const active = (window.tabs || []).find(t => t.active);
+      return {
+        windowId: window.id, state: window.state, focused: window.focused,
+        bounds: { left: window.left, top: window.top, width: window.width, height: window.height },
+        tabActive: Boolean(tab.active), activeTitle: active?.title || '', tabCount: (window.tabs || []).length,
+      };
     }
     case "focusTab": {
       const tabId = Number(params.providerTabId);
