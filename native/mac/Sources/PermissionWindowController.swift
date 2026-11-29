@@ -33,6 +33,8 @@ private final class PermissionCardView: NSView {
   private let descriptionLabel = NSTextField(wrappingLabelWithString: "")
 
   private let bottomActionRow = NSStackView()
+  /// The secondary button (restart) is only offered when the controller says it would help.
+  var secondaryWanted = false
   private let bottomPrimaryButton = NSButton(title: "", target: nil, action: nil)
   private let bottomSecondaryButton = NSButton(title: "", target: nil, action: nil)
 
@@ -292,7 +294,7 @@ private final class PermissionCardView: NSView {
       } else {
         primaryButton.title = pendingActionTitle
         primaryButton.isEnabled = true
-        if hasTopSecondaryButton { secondaryButton.isHidden = false }
+        if hasTopSecondaryButton { secondaryButton.isHidden = !secondaryWanted }
       }
       bannerBox.isHidden = true
 
@@ -315,7 +317,7 @@ private final class PermissionCardView: NSView {
       } else {
         primaryButton.title = pendingActionTitle
         primaryButton.isEnabled = true
-        if hasTopSecondaryButton { secondaryButton.isHidden = false }
+        if hasTopSecondaryButton { secondaryButton.isHidden = !secondaryWanted }
       }
       showBanner(text: message, tint: .systemBlue, bgAlpha: 0.09, borderAlpha: 0.35)
 
@@ -376,7 +378,7 @@ private final class PermissionCardView: NSView {
       } else {
         primaryButton.title = "重试"
         primaryButton.isEnabled = true
-        if hasTopSecondaryButton { secondaryButton.isHidden = false }
+        if hasTopSecondaryButton { secondaryButton.isHidden = !secondaryWanted }
       }
       showBanner(text: message, tint: .systemRed, bgAlpha: 0.10, borderAlpha: 0.45)
     }
@@ -410,6 +412,10 @@ final class PermissionWindowController: NSObject, NSWindowDelegate {
   private var chromeInProgress = false
   private var chromeSkippedForAI = false
   private var chromeCopyCount = 0
+
+  private var footerRestartButton: NSButton?
+  /// Launch time of this process, to detect a newer 1Act build installed on disk.
+  private let processLaunchDate = NSRunningApplication.current.launchDate ?? Date()
 
   private var axExplicitlyFailed = false
   private var screenExplicitlyFailed = false
@@ -669,6 +675,8 @@ final class PermissionWindowController: NSObject, NSWindowDelegate {
     let restartBtn = NSButton(title: "重启 1Act", target: self, action: #selector(handleRestartButton))
     restartBtn.bezelStyle = .rounded
     restartBtn.toolTip = "重启 1Act 软件以刷新系统权限（无需重启电脑）"
+    restartBtn.isHidden = true // shown only when a restart would actually help (see updateRestartVisibility)
+    footerRestartButton = restartBtn
 
     let doneBtn = NSButton(title: "关闭", target: self, action: #selector(handleDoneButton))
     doneBtn.bezelStyle = .rounded
@@ -777,6 +785,10 @@ final class PermissionWindowController: NSObject, NSWindowDelegate {
     }
 
     // Card 2: Screen Recording
+    let screenRestartHelps = !(screenGranted && screenCaptureValidated)
+      && (screenOpenedSystemSettings || screenExplicitlyFailed || forceShowFailures || screenValidationError != nil)
+    screenCard?.secondaryWanted = screenRestartHelps
+    updateRestartVisibility(screenRestartHelps: screenRestartHelps)
     if screenGranted && screenCaptureValidated {
       screenInProgress = false
       screenExplicitlyFailed = false
@@ -1079,6 +1091,26 @@ final class PermissionWindowController: NSObject, NSWindowDelegate {
 
   @objc private func handleVerifyAll() {
     refreshAllStates(forceShowFailures: true, triggerBridgeProbe: true)
+  }
+
+  /// macOS applies a newly granted Screen Recording permission only after the app relaunches, and a
+  /// rebuilt 1Act only takes effect after a relaunch. Offer the footer restart in exactly those cases.
+  private func updateRestartVisibility(screenRestartHelps: Bool) {
+    guard let button = footerRestartButton else { return }
+    let updatedOnDisk: Bool = {
+      guard let exe = Bundle.main.executableURL,
+            let modified = (try? FileManager.default.attributesOfItem(atPath: exe.path))?[.modificationDate] as? Date
+      else { return false }
+      return modified > processLaunchDate.addingTimeInterval(2)
+    }()
+    if updatedOnDisk {
+      button.title = "重启以更新 1Act"
+      button.toolTip = "已安装新版本 1Act，重启后生效"
+    } else {
+      button.title = "重启 1Act"
+      button.toolTip = "重启 1Act 软件使录屏权限生效（无需重启电脑）"
+    }
+    button.isHidden = !(screenRestartHelps || updatedOnDisk)
   }
 
   @objc private func handleRestartButton() {
