@@ -1,3 +1,24 @@
+# 1Act dynamic skills — design v3 (2026-11-29, supersedes v2 below)
+
+**User decision:** 1Act is a tool for the user's own local AI. Skills run with the user's full
+permissions by default — no sandbox, no modes, no workspace authorisation, no capability
+grants, no approval prompts for local skills. A sandbox that cannot see Downloads or delete a
+wrong file breaks the autonomous loop. The user's coding tool is the permission boundary.
+
+Keep from v2: registry/discovery/MCP entry, site adapters, dev vs published skills (live source
+vs immutable versions), versions/rollback/pause/uninstall, execution logs, full capability
+surface (browser, userScripts, computer use, fs, shell, media, net, storage, ui, schedule/events).
+
+Remaining light-weight safeguards (they never block normal AI work):
+- Third-party skills (imported from URL/zip/git, i.e. written by someone else): record source and
+  sha256, refuse to load if files were tampered with after install, one confirmation at install.
+- Page scripts run in Chrome's USER_SCRIPT world so web pages themselves cannot call 1Act skills.
+- Logs of every run for debugging and undo.
+- Product rules unrelated to security stay: background input never raises the target (AGENTS.md),
+  creator download settings stay respected in built-in media adapters.
+
+---
+
 # 1Act dynamic skills — design v2 (2026-11-29)
 
 Product principle: security limits dangerous behaviour, not normal AI development. The
