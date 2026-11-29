@@ -22,12 +22,16 @@ final class PIPStackCard {
   var aspectRatio: CGFloat = 16.0 / 10.0
   var completed: Bool = false
   var expireWorkItem: DispatchWorkItem?
+  /// True until the card has been laid out once, so it can "land" on top of the stack.
+  var needsEntrance = true
 
   let containerLayer = CALayer()
   let imageLayer = CALayer()
   let cursorLayer = CAShapeLayer()
   let cursorGlowLayer = CAShapeLayer()
   let scrimLayer = CALayer()
+  /// Darkens cards that are folded under the lead card so the stack reads as depth.
+  let depthDimLayer = CALayer()
   let completionIconLayer = CALayer()
   let checkmarkLayer = CAShapeLayer()
   let completionBadgeLayer = CAShapeLayer()
@@ -76,6 +80,10 @@ final class PIPStackCard {
     imageLayer.contentsGravity = .resize
     imageLayer.masksToBounds = true
     containerLayer.addSublayer(imageLayer)
+
+    depthDimLayer.backgroundColor = NSColor.black.cgColor
+    depthDimLayer.opacity = 0
+    containerLayer.addSublayer(depthDimLayer)
 
     // Glowing simulated cursor rendered cleanly inside the card
     cursorGlowLayer.path = CGPath(ellipseIn: CGRect(x: -10, y: -10, width: 20, height: 20), transform: nil)
@@ -131,6 +139,7 @@ final class PIPStackCard {
     CATransaction.begin()
     CATransaction.setDisableActions(true)
     imageLayer.frame = CGRect(origin: .zero, size: size)
+    depthDimLayer.frame = CGRect(origin: .zero, size: size)
     scrimLayer.frame = CGRect(origin: .zero, size: size)
     completionIconLayer.frame = CGRect(x: (size.width - 42) / 2, y: (size.height - 42) / 2, width: 42, height: 42)
     let badgePoint = CGPoint(x: size.width / 2 + 21, y: size.height / 2 - 17)
@@ -1090,7 +1099,7 @@ final class PIPStackController: NSObject {
     let leadH: CGFloat = aspect >= 1.0 ? (maxDisplaySize / aspect).rounded() : maxDisplaySize
 
     let extraCards = max(0, presentationOrder.count - 1)
-    let stackOffsetY: CGFloat = 10.0
+    let stackOffsetY: CGFloat = 12.0
     let pad: CGFloat = 14.0
     let totalW = leadW + pad * 2
     let totalH = leadH + CGFloat(extraCards) * stackOffsetY + pad * 2
@@ -1107,21 +1116,42 @@ final class PIPStackController: NSObject {
     let leadRect = CGRect(x: pad, y: pad, width: leadW, height: leadH)
     self.leadCardFrame = leadRect
 
-    CATransaction.begin()
-    CATransaction.setAnimationDuration(0.18)
+    // Older presentations fold under the lead card: smaller, peeking out above it, alternately tilted
+    // and dimmed, like a stack of pressed-down cards. A new lead card lands on top of the stack.
+    let timing = CAMediaTimingFunction(controlPoints: 0.22, 1.0, 0.36, 1.0)
     for (idx, id) in presentationOrder.enumerated() {
       guard let card = cardsById[id] else { continue }
       let scale = pow(0.94, CGFloat(idx))
       let w = leadW * scale
       let h = leadH * scale
-      let x = pad + (leadW - w) / 2.0
-      let y = pad + CGFloat(idx) * stackOffsetY + (leadH - h)
-      card.containerLayer.zPosition = CGFloat(100 - idx)
-      card.containerLayer.frame = CGRect(x: x, y: y, width: w, height: h)
-      card.containerLayer.opacity = idx == 0 ? 1.0 : max(0.55, 1.0 - Float(idx) * 0.14)
+      let center = CGPoint(x: pad + leadW / 2.0, y: pad + CGFloat(idx) * stackOffsetY + leadH - h / 2.0)
+      let angle: CGFloat = idx == 0 ? 0 : (idx % 2 == 1 ? -1 : 1) * min(2.0 + CGFloat(idx) * 0.8, 4.5) * .pi / 180
+      let opacity: Float = idx == 0 ? 1.0 : max(0.5, 0.92 - Float(idx - 1) * 0.16)
+      let layer = card.containerLayer
+      layer.zPosition = CGFloat(100 - idx)
+
+      if card.needsEntrance {
+        card.needsEntrance = false
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        layer.bounds = CGRect(x: 0, y: 0, width: w, height: h)
+        layer.position = CGPoint(x: center.x, y: center.y - 10)
+        layer.transform = CATransform3DMakeScale(1.06, 1.06, 1)
+        layer.opacity = 0
+        CATransaction.commit()
+      }
+
+      CATransaction.begin()
+      CATransaction.setAnimationDuration(idx == 0 ? 0.30 : 0.42)
+      CATransaction.setAnimationTimingFunction(timing)
+      layer.bounds = CGRect(x: 0, y: 0, width: w, height: h)
+      layer.position = center
+      layer.transform = CATransform3DMakeRotation(angle, 0, 0, 1)
+      layer.opacity = opacity
+      card.depthDimLayer.opacity = idx == 0 ? 0 : min(0.45, 0.22 + Float(idx - 1) * 0.12)
+      CATransaction.commit()
       card.layoutSublayers(size: CGSize(width: w, height: h))
     }
-    CATransaction.commit()
 
     cv.layoutHoverControls(leadRect: leadRect, badgeText: leadCard.badgeText)
   }
