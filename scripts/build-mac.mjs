@@ -4,6 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { installAgentIntegrations } from "../src/agent-integration.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, "..");
@@ -332,6 +333,9 @@ function main() {
     { mode: 0o755 }
   );
   fs.chmodSync(cliPath, 0o755);
+
+  // Make 1Act discoverable by the user's own agents (PATH + bootstrap skill in their skill folders).
+  for (const r of installAgentIntegrations({ oneActRoot: INSTALLED_ROOT })) console.log(`  Agent integration: ${r.item} — ${r.status}${r.path ? ` (${r.path})` : ""}`);
 
   // Verify BOTH app bundles strictly
   execFileSync("codesign", ["--verify", "--deep", "--strict", APP_DIR], { stdio: "inherit" });

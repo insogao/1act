@@ -201,6 +201,7 @@ function printHelp() {
 Usage:
   1act skill new --site <name>  Create a live skill; also link/install/publish/list/versions/rollback/pause/resume/run/test/logs/remove
   1act docs                 Print the full cua API reference (read this first)
+  1act agents [install]     Show/install 1Act for your AI tools (PATH + skill in Claude/Codex/WorkBuddy…)
   1act js '<code>'          Execute JavaScript in the persistent cua_repl daemon
   1act js -                 Read JavaScript from stdin (great for multiline blocks)
   1act js --file <path>     Execute a JavaScript file in the persistent session
@@ -365,6 +366,14 @@ async function main() {
       return response.result;
     }});
     console.log(typeof result === 'string' ? result : JSON.stringify(result,null,2));
+    return;
+  }
+
+  if (cmd === "agents") {
+    const { installAgentIntegrations, agentIntegrationStatus } = await import("../src/agent-integration.mjs");
+    const rows = argv[1] === "install" ? installAgentIntegrations() : agentIntegrationStatus();
+    for (const r of rows) console.log(`${r.item.padEnd(20)} ${r.status}${r.path ? `  ${r.path}` : ""}`);
+    if (argv[1] !== "install") console.log("\nRun `1act agents install` to make 1Act discoverable by your AI tools.");
     return;
   }
 
