@@ -203,7 +203,7 @@ export async function startDaemon({ runtimeDir = getRuntimeDir() } = {}) {
                 break;
               case "turn_ended":
                 await browserSession.run(session, () => browserRuntime.handleTurnEnded({ closeUnmarked: req.params?.closeUnmarkedTabs ?? true, status: req.params?.status || "completed" }));
-                await macClient.turnEnded({ status: req.params?.status || "completed" });
+                await browserSession.run(session, () => macClient.turnEnded({ status: req.params?.status || "completed" }));
                 result = { ok: true };
                 break;
               case "ext_reload": {

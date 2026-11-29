@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
 import { callerProcessChain } from "./presentation-host.mjs";
+import { browserSession } from "./chrome-extension-bridge.mjs";
 import { fileURLToPath } from "node:url";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -372,7 +373,9 @@ export class MacComputerUseClient {
 
   async request(method, params = {}, { timeoutMs = 30_000 } = {}) {
     await this.ensureConnected();
-    return this._writeRawRequest(method, params, timeoutMs);
+    // Tag the calling agent's session so the native side can scope per-agent state (app cards).
+    const session = browserSession.getStore();
+    return this._writeRawRequest(method, session ? { ...params, _session: session } : params, timeoutMs);
   }
 
   // MARK: Native Permission Onboarding Wizard

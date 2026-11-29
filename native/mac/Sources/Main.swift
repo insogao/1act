@@ -539,6 +539,8 @@ final class OneActAppDelegate: NSObject, NSApplicationDelegate, UNUserNotificati
     rpcQueue.async {
       do {
         let out: Any
+        // Which agent session sent this (the daemon tags every request); scopes app cards.
+        engine.currentSession = p.str("_session") ?? "default"
         switch req.method {
         case "ping":
           out = [

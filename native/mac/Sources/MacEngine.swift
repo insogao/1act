@@ -26,6 +26,11 @@ final class MacComputerUseEngine: @unchecked Sendable {
   private let backgroundInput = BackgroundInput()
   private var inputDestination: BackgroundInput.Destination?
   private var activeAppPresentationIds: Set<String> = []
+  /// Agent session of the request being handled (set per RPC on rpcQueue).
+  var currentSession = "default"
+  /// App card -> sessions that are using it. One agent's turn end must not complete another
+  /// agent's card in the shared preview.
+  private var appCardSessions: [String: Set<String>] = [:]
   private var focusRestoreTarget: NSRunningApplication?
 
   private let cancelLock = NSLock()
@@ -291,8 +296,14 @@ final class MacComputerUseEngine: @unchecked Sendable {
 
   /// `turn_ended` for Computer Use: hide floating cursor, restore focus if stolen, trigger 30s checkmark on PiP cards.
   func handleTurnEnded(status: String) {
-    let ids = activeAppPresentationIds
-    activeAppPresentationIds.removeAll()
+    let session = currentSession
+    var ids: [String] = []
+    for id in activeAppPresentationIds {
+      var users = appCardSessions[id] ?? []
+      users.remove(session)
+      if users.isEmpty { ids.append(id); appCardSessions[id] = nil } else { appCardSessions[id] = users }
+    }
+    activeAppPresentationIds.subtract(ids)
     DispatchQueue.main.async { [weak self] in
       guard let self = self else { return }
       self.cursorWindow?.hide()
@@ -317,6 +328,7 @@ final class MacComputerUseEngine: @unchecked Sendable {
     let pid = app.processIdentifier
     let windowId = targetWindows[bundleId].flatMap { windowID($0, pid: pid) }
     activeAppPresentationIds.insert(presentationId)
+    appCardSessions[presentationId, default: []].insert(currentSession)
     DispatchQueue.main.async { [weak self] in
       self?.pipStack?.upsertPresentation(presentationId: presentationId, mode: "app", title: name, base64: nil, pid: pid, windowId: windowId)
     }
