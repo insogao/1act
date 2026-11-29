@@ -78,43 +78,50 @@ For API details, use first-call runtime documentation and README. For implementa
 
 Each agent process gets its own JS bindings, so your `tab` variables are not overwritten by another agent (set `ONEACT_SESSION=<name>` to pick a session explicitly). Calls from different agents are queued one at a time. When another agent holds 1Act, stderr shows `[1act] busy: … you are #N in the queue`; wait — the call runs automatically and the queue time does not count against `--timeout`. If it waits longer than 180 s it fails with "Your code did NOT run". `1act status` shows the holder and queue. Never close or drive tabs you did not create.
 
-## Skill: X (Twitter) media download
+## Discover and run skills
 
-For a post the user asks about, use the extension-backed skill instead of scraping the page:
-
-```javascript
-await cua.x.resolveMedia("https://x.com/NASA/status/2125641758432284978"); // inspect items first if unsure
-await cua.x.downloadMedia("https://x.com/NASA/status/2125641758432284978"); // best mp4 / original photos -> Downloads/1Act/X
-```
-
-On x.com the extension also adds a "Download media (1Act)" button to posts with video, GIFs or photos. One post per user request; no bulk crawling. Protected, removed or restricted posts fail with a clear error; report it instead of trying other sources. To collect post links from a page, use `tab.evaluate(...)` (the AX tree does not include link URLs).
-
-
-Resolution returns `{ id, user, text, items }`. Each item has `kind` (`photo`, `video`, or `animated_gif`), `url`, `filename`, `fromQuote`, `sourcePostId`, and optional `bitrate`. Photos use original-size URLs (`name=orig`) and matching file extensions; GIFs download as MP4. Multi-photo and mixed posts retain media order with numbered filenames. Quoted media is included, marked `fromQuote: true`, with `_quote_<sourcePostId>` in its filename; `sourcePostId` identifies the actual media source. Downloads preserve these fields in `files`.
-
-The button is attached to the current action bar and is restored after re-render without duplicates. Resolution fails rather than silently returning incomplete media when an advertised item is unavailable or has no MP4 variant. Posts without media fail explicitly. The public embed service can return the same tombstone, empty body, or denial for removed, protected, and sensitive/age-restricted posts; 1Act reports that ambiguity and never uses cookies, authenticated API fallbacks, or automatic sensitive-content reveal. Publicly served sensitive media can resolve, but login-only media cannot. External cards, livestreams/HLS-only media, reply-parent media, and bulk downloads are outside this skill.
-
-## TikTok: save one creator-enabled video
-
-Use the user's real Chrome through the **1Act extension**, not built-in CUA.
+Skills run in real Chrome through the **1Act extension**. Start with compact discovery,
+then read the policy and parameters of the skill you need:
 
 ```javascript
-await cua.tiktok.resolveMedia("https://www.tiktok.com/@tiktok/video/7106594312292453675");
-await cua.tiktok.downloadMedia("https://www.tiktok.com/@tiktok/video/7106594312292453675");
+await cua.skills.list();
+await cua.skills.describe("media.download");
+await cua.skills.run("media.sites");
+await cua.skills.run("media.resolve", { url: "https://x.com/NASA/status/2125641758432284978" });
+await cua.skills.run("media.download", { url: "https://x.com/NASA/status/2125641758432284978", kinds: ["video"] });
 ```
 
-Downloads go to `Downloads/1Act/TikTok/`. One explicitly user-requested video per call;
-never enumerate feeds to bulk-download. The extension creates a dedicated inactive tab
-and closes it after resolution/download, without claiming existing tabs. A page/feed
-button also saves one unambiguous video on click.
+Built-ins are `media.resolve`, `media.download`, `media.sites`. MCP exposes fixed
+`skills_list`, `skills_describe`, `skills_run` tools; descriptions carry full schemas,
+return shapes, policies and examples. `cua.x.resolveMedia/downloadMedia` and
+`cua.tiktok.resolveMedia/downloadMedia` remain compatibility aliases.
 
-Respect creators: only explicit `downloadSetting: 0` is accepted (item and author flags,
-when present, must both allow it). `3` is disabled; other/unknown values fail closed.
-Private/removed/restricted videos fail. Only `video.downloadAddr` is used; retain the
-provided watermark, never substitute `playAddr`, remove watermarks or bypass DRM.
-Short links are unsupported: supply the full `https://www.tiktok.com/@user/video/id` URL.
-Cookies and Referer come from the dedicated TikTok page's fetch; CORS, challenges,
-missing permission or download rendition errors must be reported without bypasses.
-`resolveMedia` reports permission and rendition metadata; `downloadMedia` rechecks it
-on a fresh page and waits for Chrome's terminal completion. See the
-[permission evidence and limitations](../../docs/investigations/2026-11-29-tiktok-media.md).
+One explicitly requested public item/post per call; no bulk crawling, private access,
+DRM bypass, watermark removal or restriction bypass. Adapter failures and denials
+never fall back to DOM/sniffing. Generic DOM resolution runs only on sites without
+an adapter and reports `adapter: null` with “no site adapter; may be incomplete”.
+It extracts non-blob images/MP4s only, and cannot establish creator permissions.
+
+X uses public embed data, highest-bitrate MP4 and original images, preserving mixed
+order, quote provenance and GIF-as-MP4 behavior. Removed/protected/restricted or
+incomplete data fails without authenticated fallback. TikTok requires explicit
+`downloadSetting: 0`; if both item and author flags exist, both must allow downloads.
+Only `downloadAddr` is used with its provided watermark. Unknown/disabled permission,
+challenges, private data and missing rendition fail; never substitute `playAddr`.
+TikTok uses a fresh dedicated inactive tab, page-context cookies/Referer fetch, and
+Blob save; it closes that tab after completion. Downloads use Chrome's manager with
+uniquify under `Downloads/1Act/<site>/`. Do not claim file decoding from completion alone.
+
+Draft an adapter plus inspection scratch script with:
+
+```bash
+node ./bin/1act.mjs skill new --site example
+```
+
+This creates `1act-skills/example/adapter.mjs` and `inspect.mjs` without loading code
+or changing the live extension. Inspect your own tab via `tab.evaluate`, then write
+recorded fixture tests and mandatory policy checks. Bundled adapters live in
+`extension/media/sites/`; see [media architecture](../../docs/media-skills.md).
+User-authored daemon-side adapter loading and network sniffing are phase 2; MV3
+never fetches remote adapter code. Do not reinstall/reload the shared extension to
+try a draft without coordinating with its users.

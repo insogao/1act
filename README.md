@@ -74,3 +74,14 @@ npm run test:native      # 有权限的真实桌面测试，含原生文件选�
 原生测试通过 LaunchServices 后台启动一个 `.regular` 测试应用，不借用 Codex 原生 Computer Use 的输入能力。独立守卫每约 8 ms 检查窗口层级，目标窗口或其文件选择器覆盖宿主时终止测试；同时记录有效采样和心跳。报告在 `test-results/`，测试不会永久保留自己的窗口或目录。轮询测试不能证明任意时刻、任意应用都绝无闪现；受控测试通过也不能替代真实 Chrome 验收。
 
 [交接文档](HANDOFF_FOR_CODEX.md) 包含旧版本背景；最新结果应以测试输出和开发记录为准。后台输入的公开协议来源见 [第三方声明](THIRD_PARTY_NOTICES.md)。本项目不依赖或分发 Codex 的私有运行时。
+
+## Discoverable media skills
+
+Use `await cua.skills.list()` for compact metadata,
+`await cua.skills.describe("media.download")` for parameters and mandatory policy,
+and `await cua.skills.run("media.download", { url })` for a single requested item.
+Built-ins: `media.resolve`, `media.download`, `media.sites`; X/TikTok aliases remain
+available. MCP adds fixed `skills_list`, `skills_describe`, `skills_run` tools.
+Draft a new adapter with `node bin/1act.mjs skill new --site example`.
+See [media pipeline and adapter guide](docs/media-skills.md) for policy, fallback
+limits, file layout and phase 2 user-adapter plans.

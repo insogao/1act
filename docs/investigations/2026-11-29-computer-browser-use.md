@@ -470,3 +470,13 @@ GET 返回 200 video/mp4；另一公开视频 permission=3、downloadAddr 为空
 该工作树扩展，页面按钮和实际保存仍是待验证项。商店页脚本受 Chrome 限制，未读取
 列表；遗留的本次自建商店 tab 需按 ID 定向清理，不能清理整个共享 session。
 证据、参考实现、许可及开放项见 [TikTok 调查](2026-11-29-tiktok-media.md)。
+
+## Media registry / reusable pipeline (2026-11-29, offline worktree)
+
+X and TikTok now route through bundled adapters and a mandatory policy pipeline;
+`cua.skills.list/describe/run` and fixed MCP discovery tools expose the operations.
+The [implementation evidence and open issues](2026-11-29-media-skills.md) preserve
+initial test failures and distinguish deterministic verification from live media
+validation. Existing X/TikTok live-download and final-file-decoding open items
+remain open; this worktree did not reload the shared extension or restart the
+production daemon. User adapters and network sniffing are deferred.

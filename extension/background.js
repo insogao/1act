@@ -1,3 +1,4 @@
+import { runMedia } from "./media/registry.js";
 /**
  * 1Act MV3 Chrome Extension Background Service Worker.
  * - Connects to local 1Act WebSocket bridge (ws://127.0.0.1:18923) with alarm keepalive
@@ -404,6 +405,11 @@ async function handleRpc(method, params = {}) {
       }
       return { ok: true, closedTabIds };
     }
+
+    case "mediaResolve":
+      return runMedia('resolve', params.url);
+    case "mediaDownload":
+      return runMedia('download', params.url, { kinds: params.kinds, subdir: params.subdir });
 
     case "tiktokMediaResolve":
       return resolveTikTokMedia(params.url);

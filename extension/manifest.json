@@ -30,6 +30,7 @@
         "https://mobile.x.com/*"
       ],
       "js": [
+        "media/button-content.js",
         "x-media-content.js"
       ],
       "run_at": "document_idle"
@@ -40,6 +41,7 @@
         "https://tiktok.com/*"
       ],
       "js": [
+        "media/button-content.js",
         "tiktok-media-content.js"
       ],
       "run_at": "document_idle"
