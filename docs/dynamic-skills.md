@@ -24,7 +24,7 @@ needed per skill. `skill new NAME --dir PATH` creates and links an arbitrary sou
 directory. `skill link DIR` or `skill install DIR --dev` links existing source
 without copying. The default dev root is ~/1act-dev; dev sources take precedence
 over installed versions with the same name. `remove` unlinks a dev skill but keeps
-its source. For a default-root source, move it outside ~/1act-dev to stop discovery.
+its source. Removed dev sources stay on disk and are hidden from discovery until linked again.
 
 Production storage is ~/.1act, with skills below skills/NAME/versions/VERSION/,
 state.json alongside versions/, per-skill data under data/skills/NAME/, links in
@@ -161,3 +161,35 @@ in dynamic-page-scripts.md. Earlier worker/VM, hash approval and Seatbelt design
 were superseded and removed. Browser sessions still share the user's Chrome
 profile; there is no per-chat browser isolation. Native/TCC permissions remain
 user-controlled; this feature does not reset or approve system security prompts.
+
+## Parent live acceptance (coordinated, one-time extension upgrade)
+
+1. Integrate this branch, install npm dependencies and update the daemon code.
+   Coordinate any production daemon restart and extension reload with other users;
+   this implementation session did neither. No native app changes are required.
+2. Load the merged extension once, connect to the intended daemon and confirm
+   `1act doctor`. Keep an independent window-order observer running for native
+   checks; use only 1Act, no native Codex CUA participation.
+3. Give an independent AI only this guide and the 1Act skill guide. Have it run
+   `skill new live-check --site example.com --dir /tmp/1act-live-check`, replace
+   main.mjs with a Node fs/child_process example and a local helper import, then
+   `skill run live-check --args '{}'`. Have it edit the helper and rerun; verify
+   the new value, no prompts/reloads/restarts and `skill logs live-check`.
+4. Have that AI add an owned example.com tab/evaluate/close-on-return operation,
+   rerun and verify the page result and tab cleanup while Chrome stays background.
+   Add a matching ui.buttons spec and verify the cached data updates and ✓/! state.
+5. `skill install examples/skills/page-links`; run its inspect operation offline,
+   then its browser operation. Publish two versions of a separate local skill,
+   list/rollback/pause/resume; verify disabled runs fail and rollback selects the
+   requested version. Edit an installed file, confirm “modified since install”
+   appears in list/describe/logs and the edited code still runs.
+6. For userScripts, follow dynamic-page-scripts.md. Test register/status/execute,
+   USER_SCRIPT act.call dispatch to a named operation, and pause/remove unregister.
+   Do not automate Chrome's Allow User Scripts toggle; if off, verify the documented
+   CDP execution fallback and persistent-registration error.
+7. Install the Bluesky example, request one public image and inspect the completed
+   Chrome download and decoded file. Cleanup only these test skills/tabs/files.
+
+Open live checks: generic page button placement on Bluesky's changing DOM, actual
+Bluesky CDN downloads and file decoding, real USER_SCRIPT dispatch with this daemon,
+and native App convenience calls. Unit/mocked checks do not establish those results.

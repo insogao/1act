@@ -146,10 +146,10 @@ export async function startDaemon({ runtimeDir = getRuntimeDir() } = {}) {
                 result = { ok: true, pid: process.pid, runtimeDir };
                 break;
               case "skill_unregister":
-                userSkills.queueUnregister(req.params.name);await skillBridge.flush();result={queued:!browserRuntime.extensionBridge.isConnected};break;
+                userSkills.queueUnregister(req.params.name);await skillBridge.flush();result={ok:true,queued:!browserRuntime.extensionBridge.isConnected};break;
               case "skill_run": {
                 const controller=new AbortController();gone.then(()=>controller.abort());
-                result = await userSkills.run(req.params.name, req.params.args || {},{session,signal:controller.signal});
+                result = {ok:true,result:await userSkills.run(req.params.name, req.params.args || {},{session,signal:controller.signal,callerPids:req.params.callerPids})};
                 break;
               }
               case "js":

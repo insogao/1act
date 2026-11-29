@@ -25,7 +25,7 @@ export async function runMcpServer() {
 
   const macRuntimeDir =
     process.env.ONEACT_RUNTIME_DIR || path.join(os.homedir(), ".1act", "runtime");
-  const macClient = new MacComputerUseClient({ runtimeDir: macRuntimeDir, ...skillNativeOptions(macClient,browserRuntime,macRuntimeDir) });
+  const macClient = new MacComputerUseClient({ runtimeDir: macRuntimeDir });
   const browserRuntime = new BrowserRuntime({ hudClient: macClient });
   const repl = new CuaReplEngine({
     macClient,

@@ -63,19 +63,16 @@ creator permission. Downloads require exactly one matching generic item; ambiguo
 pages fail rather than saving a gallery. Redirects onto known policy sites fail
 before DOM extraction.
 
-## Writing an adapter
+## Writing a user skill
 
-`1act skill new --site example` creates `1act-skills/example/adapter.mjs` and
-`inspect.mjs` in the current directory, refusing overwrite. The commented scratch
-script shows how to inspect an agent-owned tab with `tab.evaluate` to identify
-JSON IDs and paths. The adapter template defaults to a throwing policy. Add safe
-recorded fixtures, explicit ID/privacy/permission checks and tests before bundling.
-
-Phase 1 loads only bundled adapters imported by `extension/media/registry.js`.
-Generated files are drafts and are not auto-registered. Phase 2 user adapters will
-run daemon-side with a separate registration/execution boundary, without remote
-code loading in MV3 and without replacing/bypassing built-in site policies.
-Network sniffing, user adapter loading and per-chat browser isolation are deferred.
+`1act skill new NAME --site example.com` creates a live daemon-side Node skill.
+Use ctx.media blocks and owned browser tabs, or import ordinary Node modules.
+`skill link DIR` works for existing source and `skill publish NAME` records a
+version. No per-skill extension rebuild, reload, restart or prompt is needed.
+See [dynamic skills](dynamic-skills.md) for the current API and authoring loop.
+The older scaffoldSkill() programmatic function remains for bundled-adapter
+compatibility; its drafts are not automatically registered as extension code.
+Network sniffing and per-chat browser isolation are not implemented.
 
 ## Independent references
 

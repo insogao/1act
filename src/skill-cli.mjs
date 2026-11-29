@@ -11,19 +11,20 @@ export async function skillCli(argv,{run,unregister}={}){
  const dir=argv.includes('--dir')?path.resolve(argv[argv.indexOf('--dir')+1]):path.join(s.devDirectory,n);if(fs.existsSync(dir))throw Error('Scaffold exists');fs.mkdirSync(dir,{recursive:true});fs.writeFileSync(path.join(dir,'skill.json'),JSON.stringify(manifest,null,2));fs.writeFileSync(path.join(dir,'main.mjs'),'export async function run(ctx,args) { const tab=await ctx.browser.openTab(args.url); return tab.evaluate(()=>({title:document.title,url:location.href})); }\n');fs.writeFileSync(path.join(dir,'test-args.json'),JSON.stringify({url:`https://${host}/`}));fs.writeFileSync(path.join(dir,'README.md'),'Live dev skill. See docs/dynamic-skills.md.\n');s.link(dir);return {directory:dir};
  }
  if(action==='install'){
- let source=name,temp,commit;
+ let source=name,temp,commit,zipPath;
  try {
- if(/^https:\/\//.test(name)||name?.endsWith('.git')) {temp=fs.mkdtempSync(path.join(os.tmpdir(),'1act-git-'));source=path.join(temp,'skill');execFileSync('git',['clone','--depth','1','--',name,source],{stdio:'pipe',env:{...process.env,GIT_TERMINAL_PROMPT:'0'}});commit=execFileSync('git',['-C',source,'rev-parse','HEAD'],{encoding:'utf8'}).trim();fs.rmSync(path.join(source,'.git'),{recursive:true,force:true});}
- else if(name?.endsWith('.zip')) {
+ if((/^https:\/\//.test(name)&&!new URL(name).pathname.endsWith('.zip'))||name?.endsWith('.git')) {temp=fs.mkdtempSync(path.join(os.tmpdir(),'1act-git-'));source=path.join(temp,'skill');execFileSync('git',['clone','--depth','1','--',name,source],{stdio:'pipe',timeout:60000,env:{...process.env,GIT_TERMINAL_PROMPT:'0',GIT_ASKPASS:'/usr/bin/false',SSH_ASKPASS:'/usr/bin/false',GIT_SSH_COMMAND:'ssh -oBatchMode=yes'}});commit=execFileSync('git',['-C',source,'rev-parse','HEAD'],{encoding:'utf8'}).trim();fs.rmSync(path.join(source,'.git'),{recursive:true,force:true});}
+ else if(name?.endsWith('.zip') || /^https:\/\//.test(name)) {
  temp=fs.mkdtempSync(path.join(os.tmpdir(),'1act-zip-'));source=path.join(temp,'skill');fs.mkdirSync(source);
+ zipPath=path.resolve(name);if(/^https:\/\//.test(name)){const r=await fetch(name,{signal:AbortSignal.timeout(60000)});if(!r.ok)throw Error('Skill archive HTTP '+r.status);zipPath=path.join(temp,'archive.zip');fs.writeFileSync(zipPath,Buffer.from(await r.arrayBuffer()));}
  execFileSync('python3',['-c', `import zipfile,pathlib,stat,sys
 root=pathlib.Path(sys.argv[2]); total=0
 with zipfile.ZipFile(sys.argv[1]) as z:
  for i in z.infolist():
   p=pathlib.PurePosixPath(i.filename); total+=i.file_size
-  if p.is_absolute() or '..' in p.parts or '\\' in i.filename or stat.S_ISLNK(i.external_attr >> 16) or total>16777216: raise ValueError('Unsafe skill archive')
+  if p.is_absolute() or '..' in p.parts or chr(92) in i.filename or stat.S_ISLNK(i.external_attr >> 16) or total>16777216: raise ValueError('Unsafe skill archive')
  z.extractall(root)
-`,path.resolve(name),source]);
+`,zipPath,source]);
  if(!fs.existsSync(path.join(source,'skill.json'))){const entries=fs.readdirSync(source);if(entries.length===1)source=path.join(source,entries[0]);}
  }
  if(argv.includes('--dev')){if(temp)throw Error('Use a persistent local directory for --dev');return s.link(source);}

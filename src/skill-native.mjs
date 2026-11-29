@@ -9,6 +9,6 @@ export function skillNativeOptions(macClient,browserRuntime,runtimeDir){
  api ||= createCuaApi({macClient,browserRuntime,nodeRepl:{write(){},emitImage(){}},screenshotDir:path.join(runtimeDir,'screenshots'),runtimeDir});
  const app=await api.getApp(id);return app[method](...args);
  },
- uiCall:async(method,args)=>{if(method==='ui.preview'){await macClient.pipUpsert(args[0]);return {updated:true};}return {message:String(args[0]),logged:true};},
+ uiCall:async(method,args,context={})=>{if(method==='ui.preview'){await macClient.autoAttachHost(context.callerPids);await macClient.pipUpsert(args[0]);return {updated:true};}return {message:String(args[0]),logged:true};},
  };
 }
