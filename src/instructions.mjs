@@ -5,6 +5,9 @@ export const TOOL_JS_DESCRIPTION = `Control native macOS apps or browsers by rea
 
 On the first invocation (or after \`js_reset\`), execute one of the entry points below, optionally assigning its result to a variable. The tool result will include API documentation and, when creating/selecting a tab or selecting an app, its initial UI state.
 
+Discover available skills (then use \`cua.skills.describe(name)\` and \`cua.skills.run(name, args)\`):
+\`await cua.skills.list();\`
+
 Inventory of available apps, browsers, and tabs:
 \`\`\`javascript
 await cua.getState();
@@ -76,30 +79,15 @@ tab.evaluate(expression: string): Promise<any>; // runs JS in the page (awaits p
 // Escape hatch for advanced DOM locators: tab.playwright (Playwright Page)
 \`\`\`
 
-### Skills: X (Twitter) media
-Runs inside the user's real Chrome through the 1Act extension; one user-requested post at a time, public posts only.
-\`\`\`typescript
-await cua.x.resolveMedia("https://x.com/<user>/status/<id>"); // { id, user, text, items: [{ kind: "video"|"animated_gif"|"photo", url, filename, bitrate?, fromQuote: boolean, sourcePostId: string }] }
-await cua.x.downloadMedia(postUrl, { kinds?: ["video"], subdir?: "1Act/X" }); // saves via Chrome Downloads -> { files: [{ state, path }] }
-\`\`\`
-
-Photos use name=orig and matching extensions; GIFs are MP4. Mixed media retains post order. Quoted media is included with fromQuote=true and a _quote_<sourcePostId> filename suffix. Resolution fails for unavailable media or posts without media. Removed/protected/sensitive/age-restricted posts may share an indistinguishable public-endpoint error; no authenticated fallback is used.
+### Discoverable skills
+Built-ins: media.resolve, media.download, media.sites. Runs in real Chrome via the 1Act extension.
+Use \`await cua.skills.list()\` for compact metadata, \`await cua.skills.describe("media.download")\` for parameters, policies and an example, and \`await cua.skills.run("media.download", { url })\` to run.
+Results report the adapter or label generic DOM fallback as incomplete. Site policies cannot be bypassed; failures never fall back. One explicitly requested public item/post per call, no bulk crawl or access-control/DRM/watermark bypass. TikTok requires explicit creator downloadSetting=0 and saves only its provided download rendition.
+Compatibility aliases: \`cua.x.resolveMedia/downloadMedia\`, \`cua.tiktok.resolveMedia/downloadMedia\`.
+MCP has fixed \`skills_list\`, \`skills_describe\`, \`skills_run\` tools. Draft an adapter with \`1act skill new --site <name>\`; user adapter loading is phase 2.
 
 ### Multiple agents
 Each calling agent gets its own JS bindings (set \`ONEACT_SESSION\` to choose the session explicitly). Calls from different agents run one at a time; if another agent holds 1Act you see \`[1act] busy: …\` on stderr and your call runs automatically when it is free — do not retry. \`1act status\` shows who holds 1Act and the queue. Only touch tabs you created.
-
-### Skills: TikTok video
-Runs in real Chrome via 1Act's extension. One explicitly requested public video at a time.
-Only creator-enabled Save video downloads are allowed: downloadSetting must be 0;
-disabled, unknown, private, removed or restricted items fail. Uses TikTok's downloadAddr
-with its existing watermark; no playback/DRM bypass, no bulk crawl, no short URLs.
-Opens and closes a dedicated inactive tab; does not disturb existing tabs.
-\`\`\`typescript
-await cua.tiktok.resolveMedia("https://www.tiktok.com/@<user>/video/<id>"); // { id, user, permission, items }
-await cua.tiktok.downloadMedia(videoUrl); // Downloads/1Act/TikTok -> { files: [{ state: "complete", path }] }
-\`\`\`
-TikTok pages/feeds also have a Save video (1Act) button when a single target is identifiable.
-Page fetch/CORS, sign-in challenges or unavailable download renditions fail with an error.
 
 ### Discovery & Output
 \`\`\`typescript

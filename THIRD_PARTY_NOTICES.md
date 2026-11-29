@@ -74,3 +74,14 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+## Media skill registry references
+
+The registry's fixed list/describe/run surface was independently designed after
+reviewing [AnyUse meta_tools.py](https://github.com/michaelAGI/anyuse/blob/main/mcpserver/meta_tools.py)
+(MIT, Copyright (c) 2026 AnyUse contributors). Separation of discovery metadata
+and executable adapters was informed by
+[Browsentic tool-registry.ts](https://github.com/imshaikot/browsentic/blob/main/src/lib/bridge/tool-registry.ts)
+(Apache License 2.0). No code from either project is incorporated or redistributed.
+No GPL-3.0 ScriptCat source is incorporated or depended upon. The existing X and
+TikTok public-source notices above also apply to their relocated `media/sites/*-data.js` decoders.

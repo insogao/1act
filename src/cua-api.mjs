@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import { createSkillRegistry } from "./skill-registry.mjs";
 import path from "node:path";
 import { AXDiffTracker } from "./ax-diff.mjs";
 import { CORE_DOCUMENTATION } from "./instructions.mjs";
@@ -378,54 +379,34 @@ export function createCuaApi({
       return tab;
     };
 
-    /**
-     * X (Twitter) media skill, executed inside the user's Chrome by the 1Act extension.
-     * resolveMedia(url) -> { id, user, text, items: [{ kind, url, filename, bitrate?, fromQuote, sourcePostId }] }
-     * downloadMedia(url, { kinds?: ["video","animated_gif","photo"], subdir? }) ->
-     *   { id, user, files: [{ kind, filename, state, path }] } saved under Downloads/<subdir>.
-     */
-    cua.x = {
-      async resolveMedia(postUrl, options) {
-        await browserRuntime.assertChromeExtensionConnected();
-        const result = await browserRuntime.extensionBridge.call("xMediaResolve", { url: String(postUrl) }, { timeoutMs: 30_000 });
-        maybeEmitText(
-          `X post ${result.id} (@${result.user}): ${result.items.length} media item(s)\n` +
-            result.items.map((it) => `  ${it.kind}${it.fromQuote ? ` (quote ${it.sourcePostId})` : ""}${it.bitrate ? ` ${Math.round(it.bitrate / 1000)} kbps` : ""}: ${it.filename}`).join("\n"),
-          options
-        );
-        return result;
-      },
-      async downloadMedia(postUrl, options = {}) {
-        await browserRuntime.assertChromeExtensionConnected();
-        const result = await browserRuntime.extensionBridge.call(
-          "xMediaDownload",
-          { url: String(postUrl), kinds: options.kinds, subdir: options.subdir },
-          { timeoutMs: 180_000 }
-        );
-        const done = result.files.filter((f) => f.state === "complete");
-        maybeEmitText(
-          `X post ${result.id} (@${result.user}): ${done.length}/${result.files.length} file(s) saved\n` +
-            result.files.map((f) => `  ${f.state}: ${f.path || f.filename}${f.error ? ` (${f.error})` : ""}`).join("\n")
-        );
+    const skillRegistry = createSkillRegistry(async (method, args) => {
+      await browserRuntime.assertChromeExtensionConnected();
+      return browserRuntime.extensionBridge.call(method, args, { timeoutMs: method === 'mediaDownload' ? 180_000 : 45_000 });
+    });
+    cua.skills = {
+      list() { const result = skillRegistry.list(); maybeEmitJson(result); return result; },
+      describe(name) { const result = skillRegistry.describe(name); maybeEmitJson(result); return result; },
+      async run(name, args = {}, options) {
+        const result = await skillRegistry.run(name, args);
+        maybeEmitJson(result, options);
         return result;
       },
     };
-
-    // Single requested public video; the extension verifies creator download permission.
-    cua.tiktok = {
-      async resolveMedia(videoUrl, options) {
-        await browserRuntime.assertChromeExtensionConnected();
-        const result = await browserRuntime.extensionBridge.call("tiktokMediaResolve", { url: String(videoUrl) }, { timeoutMs: 45_000 });
-        maybeEmitText(`TikTok video ${result.id} (@${result.user}): Save video enabled\n  ${result.items[0].filename}`, options);
-        return result;
-      },
-      async downloadMedia(videoUrl) {
-        await browserRuntime.assertChromeExtensionConnected();
-        const result = await browserRuntime.extensionBridge.call("tiktokMediaDownload", { url: String(videoUrl) }, { timeoutMs: 180_000 });
-        maybeEmitText(`TikTok video ${result.id} (@${result.user}): saved\n  ${result.files[0].path || result.files[0].filename}`);
-        return result;
-      },
-    };
+    // Compatibility names use the same discovery, dispatch and policy pipeline.
+    for (const site of ['x', 'tiktok']) {
+      cua[site] = {
+        async resolveMedia(url, options) {
+          const { findAdapter } = await import('../extension/media/registry.js');
+          if (findAdapter(String(url))?.name !== site) throw new Error(`Expected ${site} media URL.`);
+          return cua.skills.run('media.resolve', { url: String(url) }, options);
+        },
+        async downloadMedia(url, options = {}) {
+          const { findAdapter } = await import('../extension/media/registry.js');
+          if (findAdapter(String(url))?.name !== site) throw new Error(`Expected ${site} media URL.`);
+          return cua.skills.run('media.download', { url: String(url), ...(options.kinds && { kinds: options.kinds }), ...(options.subdir && { subdir: options.subdir }) }, options);
+        },
+      };
+    }
 
     cua.getTab = async (reference, options = {}) => {
       const managed = await browserRuntime.getTab(reference, options);

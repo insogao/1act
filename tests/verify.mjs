@@ -443,7 +443,15 @@ async function testMcpServer(testUrl) {
 
     const tools = await call("tools/list");
     const toolNames = tools.result.tools.map((t) => t.name);
-    assert.deepEqual(toolNames, ["js", "js_reset", "turn_ended"]);
+    assert.deepEqual(toolNames, ["skills_list", "skills_describe", "skills_run", "js", "js_reset", "turn_ended"]);
+    const skillList = await call('tools/call', { name: 'skills_list', arguments: {} });
+    assert.deepEqual(JSON.parse(skillList.result.content[0].text).map(skill => skill.name), ['media.resolve', 'media.download', 'media.sites']);
+    const description = await call('tools/call', { name: 'skills_describe', arguments: { name: 'media.download' } });
+    assert.match(JSON.parse(description.result.content[0].text).policy, /downloadSetting/);
+    const sites = await call('tools/call', { name: 'skills_run', arguments: { name: 'media.sites' } });
+    assert.equal(JSON.parse(sites.result.content[0].text)[1].name, 'tiktok');
+    const denied = await call('tools/call', { name: 'skills_run', arguments: { name: 'media.resolve', args: { url: [] } } });
+    assert.equal(denied.result.isError, true);
 
     const openRes = await call("tools/call", {
       name: "js",
