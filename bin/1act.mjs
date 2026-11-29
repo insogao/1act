@@ -358,7 +358,7 @@ async function main() {
   }
 
   if (cmd === 'skill') {
-    console.log(JSON.stringify(await skillCli(argv.slice(1), {run: async (name,args) => {
+    console.log(JSON.stringify(await skillCli(argv.slice(1), {unregister:async name=>{if(fs.existsSync(getSocketPath()))await sendDaemonRpc(getSocketPath(),'skill_unregister',{name});},run: async (name,args) => {
       await ensureDaemonRunning();
       return sendDaemonRpc(getSocketPath(), 'skill_run', {name,args});
     }}), null, 2));

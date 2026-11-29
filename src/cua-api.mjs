@@ -383,7 +383,7 @@ export function createCuaApi({
     const skillRegistry = createSkillRegistry(async (method, args) => {
       await browserRuntime.assertChromeExtensionConnected();
       return browserRuntime.extensionBridge.call(method, args, { timeoutMs: method === 'mediaDownload' || method === 'skillSave' ? 180_000 : 45_000 });
-    }, { runtimeDir: macClient.runtimeDir || runtimeDir, computerCall: async(id,method,args) => {
+    }, { runtimeDir: macClient?.runtimeDir || runtimeDir, computerCall: async(id,method,args) => {
       const app=await cua.getApp(id);
       if(!['getAXState','getScreenshot','click','drag','scroll','pressKey','typeText','paste','setValue','selectText'].includes(method))throw new Error('Unsupported App method');
       return app[method](...args);

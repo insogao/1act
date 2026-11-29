@@ -65,10 +65,13 @@ export class UserSkills {
  state.versions[m.version]={hash:snap.hash,files:snap.locks,origin,installedAt:new Date().toISOString(),signature:null};state.active=m.version;state.origin=origin;this.writeState(m.name,state);
  this.log(m.name,{event:'install',version:m.version,origin,hash:snap.hash});return {name:m.name,version:m.version,source:'user',kind:'installed',integrity:'unchanged',status:'ready',directory:dest};
  }
- setStatus(name,status){const l=this.locate(name);if(l.kind==='dev'){const links=this.links();links[name]={path:l.directory,paused:status==='disabled'};this.writeLinks(links);}else{const state=this.state(name);state.paused=status==='disabled';this.writeState(name,state);}return this.describe(name);}
+ pendingUnregister(){try{return JSON.parse(fs.readFileSync(path.join(this.root,'unregister-skills.json'),'utf8'));}catch(e){if(e.code==='ENOENT')return [];throw e;}}
+ queueUnregister(name){fs.mkdirSync(this.root,{recursive:true});fs.writeFileSync(path.join(this.root,'unregister-skills.json'),JSON.stringify([...new Set([...this.pendingUnregister(),name])]));}
+ clearUnregister(name){const names=this.pendingUnregister();if(names.includes(name))fs.writeFileSync(path.join(this.root,'unregister-skills.json'),JSON.stringify(names.filter(n=>n!==name)));}
+ setStatus(name,status){if(status==='disabled')this.queueUnregister(name);const l=this.locate(name);if(l.kind==='dev'){const links=this.links();links[name]={path:l.directory,paused:status==='disabled'};this.writeLinks(links);}else{const state=this.state(name);state.paused=status==='disabled';this.writeState(name,state);}return this.describe(name);}
  versions(name){const state=this.state(name);return {active:state.active,versions:state.versions};}
  rollback(name,version){const state=this.state(name),versions=Object.keys(state.versions);version ||= versions[versions.indexOf(state.active)-1];if(!state.versions[version])throw Error('Unknown installed version');state.active=version;state.origin=state.versions[version].origin;this.writeState(name,state);const snap=this.readDirectory(path.join(this.directory,name,'versions',version),name);return {name,active:version,integrity:snap.hash===state.versions[version].hash?'unchanged':'modified since install'};}
- remove(name,{purge=false}={}){if(!validName(name))throw Error('Invalid name');const links=this.links();delete links[name];this.writeLinks(links);fs.rmSync(path.join(this.directory,name),{recursive:true,force:true});if(purge)fs.rmSync(path.join(this.root,'data','skills',name),{recursive:true,force:true});return {removed:name,dataKept:!purge,devSourceKept:true};}
+ remove(name,{purge=false}={}){if(!validName(name))throw Error('Invalid name');this.queueUnregister(name);const links=this.links();delete links[name];this.writeLinks(links);fs.rmSync(path.join(this.directory,name),{recursive:true,force:true});if(purge)fs.rmSync(path.join(this.root,'data','skills',name),{recursive:true,force:true});return {removed:name,dataKept:!purge,devSourceKept:true};}
  log(name,event){const file=path.join(this.root,'logs','skills',name+'.jsonl');fs.mkdirSync(path.dirname(file),{recursive:true});fs.appendFileSync(file,JSON.stringify({time:new Date().toISOString(),...event})+'\n');}
  async run(name,args={},options={}){
  const started=Date.now(),runId=crypto.randomUUID();let meta;
@@ -84,6 +87,7 @@ export class UserSkills {
  if(method==='media.pageJson')return pageJson(a[0],a[1],a[2]);
  if(method==='browser.openTab'){const t=await this.call('skillOpenTab',{url:a[0]});if(!live){await this.call('skillCloseTab',{tabId:t.tabId});throw Error('Run ended');}tabs.add(t.tabId);return t;}
  if(method==='media.save'||method==='downloads.save'){if(a[0].tabId&&!tabs.has(a[0].tabId))throw Error('Tab not owned by this run');return this.call('skillSave',{...a[0],skill:name});}
+ if(method==='browser.userScriptsRegister')this.clearUnregister(name);
  if(method.startsWith('browser.userScripts'))return this.call(method.slice('browser.'.length),{...a[0],skill:name});
  if(method==='computer.call'){if(!this.computerCall)throw Error('Computer broker unavailable');return this.computerCall(a[0],a[1],a[2] || []);}
  if(method.startsWith('storage.')){if(!/^[a-zA-Z0-9_-]{1,80}$/.test(a[0]))throw Error('Invalid storage key');const file=path.join(dataDir,a[0]+'.json');if(method==='storage.set'){fs.writeFileSync(file,JSON.stringify(a[1]));return null;}try{return JSON.parse(fs.readFileSync(file,'utf8'));}catch(e){if(e.code==='ENOENT')return null;throw e;}}

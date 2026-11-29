@@ -3,7 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { UserSkills, validateManifest } from './user-skills.mjs';
-export async function skillCli(argv,{run}={}){
+export async function skillCli(argv,{run,unregister}={}){
  const [action,name]=argv,s=new UserSkills();
  if(action==='new'){
  const i=argv.indexOf('--site'),host=i<0?'example.com':argv[i+1],n=name==='--site'?host.replace(/\./g,'-'):name;
@@ -34,9 +34,9 @@ with zipfile.ZipFile(sys.argv[1]) as z:
  if(action==='list')return s.list();
  if(action==='versions')return s.versions(name);
  if(action==='rollback')return s.rollback(name,argv[2]);
- if(['pause','disable','resume','enable'].includes(action))return s.setStatus(name,['pause','disable'].includes(action)?'disabled':'enabled');
+ if(['pause','disable','resume','enable'].includes(action)){const result=s.setStatus(name,['pause','disable'].includes(action)?'disabled':'enabled');if(['pause','disable'].includes(action))await unregister?.(name);return result;}
  if(action==='logs'){const file=path.join(s.root,'logs','skills',name+'.jsonl');return fs.existsSync(file)?fs.readFileSync(file,'utf8').trim().split('\n').map(line=>JSON.parse(line)):[];}
- if(action==='remove')return s.remove(name,{purge:argv.includes('--purge')});
+ if(action==='remove'){const result=s.remove(name,{purge:argv.includes('--purge')});await unregister?.(name);return result;}
  if(action==='link')return s.link(name);
  if(action==='test'||action==='run'){const i=argv.indexOf('--args');return run(name,i<0?{}:JSON.parse(argv[i+1]));}
  throw Error('Usage: 1act skill new|run|test|logs|publish|install|versions|rollback|pause|resume|remove');

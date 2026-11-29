@@ -37,7 +37,7 @@ export async function startDaemon({ runtimeDir = getRuntimeDir() } = {}) {
     await browserRuntime.assertChromeExtensionConnected();
     return browserRuntime.extensionBridge.call(method,args,{timeoutMs:180_000});
   }});
-  connectSkillBridge(browserRuntime.extensionBridge,userSkills);
+  const skillBridge=connectSkillBridge(browserRuntime.extensionBridge,userSkills);
   // One JS binding scope per calling agent so two agents never overwrite each other's `tab`
   // variables. The CLI derives the session from the calling agent process (or ONEACT_SESSION).
   const sessionIdleMs = Number(process.env.ONEACT_SESSION_IDLE_MS || 2 * 60 * 60 * 1000);
@@ -145,6 +145,8 @@ export async function startDaemon({ runtimeDir = getRuntimeDir() } = {}) {
               case "ping":
                 result = { ok: true, pid: process.pid, runtimeDir };
                 break;
+              case "skill_unregister":
+                userSkills.queueUnregister(req.params.name);await skillBridge.flush();result={queued:!browserRuntime.extensionBridge.isConnected};break;
               case "skill_run": {
                 const controller=new AbortController();gone.then(()=>controller.abort());
                 result = await userSkills.run(req.params.name, req.params.args || {},{session,signal:controller.signal});
