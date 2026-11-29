@@ -1,6 +1,6 @@
 {
   "name": "1act",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Unified Computer Use & Browser Use runtime (cua_repl) for macOS and Chrome with background execution, PiP live thumbnail HUD, and animated software cursor.",
   "type": "module",
   "bin": {

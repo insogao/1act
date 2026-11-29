@@ -19,6 +19,9 @@ const BIN_PATH = path.join(MACOS_DIR, "1Act");
 const ICNS_PATH = path.join(RESOURCES_DIR, "AppIcon.icns");
 const INSTALLED_ROOT = path.join(os.homedir(), ".1act");
 const INSTALLED_APP_DIR = path.join(INSTALLED_ROOT, "1Act.app");
+const PKG_VERSION = JSON.parse(fs.readFileSync(path.join(ROOT, "package.json"), "utf8")).version;
+// Monotonic build number for macOS (major*10000 + minor*100 + patch).
+const BUILD_NUMBER = String(PKG_VERSION.split(".").map(Number).reduce((n, v, i) => n + v * [10000, 100, 1][i], 0));
 
 function detectSigningIdentity() {
   if (process.env.ONEACT_SIGN_IDENTITY) {
@@ -67,9 +70,9 @@ function writeInfoPlist() {
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>
-  <string>1.0.0</string>
+  <string>${PKG_VERSION}</string>
   <key>CFBundleVersion</key>
-  <string>10</string>
+  <string>${BUILD_NUMBER}</string>
   <key>LSMinimumSystemVersion</key>
   <string>13.0</string>
   <key>LSUIElement</key>
