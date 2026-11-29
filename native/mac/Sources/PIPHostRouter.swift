@@ -18,7 +18,14 @@ final class PIPHostRouter {
   var onTakeoverDone: ((String) -> Void)? { didSet { forEach { $0.onTakeoverDone = onTakeoverDone } } }
   var onFocusPresentation: ((String) -> Void)? { didSet { forEach { $0.onFocusPresentation = onFocusPresentation } } }
 
-  init() { wire(fallback) }
+  /// Default: one global preview for every agent (shown while work runs, gone when it ends).
+  /// ONEACT_PREVIEW_HOST_BOUND=1 restores one preview per host app, attached to its window.
+  let hostBound = ProcessInfo.processInfo.environment["ONEACT_PREVIEW_HOST_BOUND"] == "1"
+
+  init() {
+    wire(fallback)
+    fallback.globalFloating = !hostBound
+  }
 
   private var all: [PIPStackController] { [fallback] + stacks.values }
   private func forEach(_ body: (PIPStackController) -> Void) { all.forEach(body) }
@@ -53,20 +60,42 @@ final class PIPHostRouter {
   }
 
   private static func guiCaller(_ pids: [pid_t]) -> NSRunningApplication? {
-    pids.compactMap { NSRunningApplication(processIdentifier: $0) }.first {
+    ancestry(of: pids).compactMap { NSRunningApplication(processIdentifier: $0) }.first {
       $0.activationPolicy == .regular && $0.bundleIdentifier != Bundle.main.bundleIdentifier
     }
+  }
+
+  /// The CLI reports its caller chain using `ps`, which sandboxed agent shells (e.g. WorkBuddy's
+  /// sandbox-cli) cannot run, so the chain may stop at the first pid. Walk the parents here with
+  /// sysctl, which needs no subprocess and is unaffected by the caller's sandbox.
+  static func ancestry(of pids: [pid_t]) -> [pid_t] {
+    var out: [pid_t] = []
+    var seen = Set<pid_t>()
+    for start in pids {
+      var pid = start
+      while pid > 1, !seen.contains(pid), out.count < 64 {
+        out.append(pid); seen.insert(pid)
+        var info = kinfo_proc()
+        var size = MemoryLayout<kinfo_proc>.stride
+        var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_PID, pid]
+        guard sysctl(&mib, 4, &info, &size, nil, 0) == 0, size > 0 else { break }
+        pid = info.kp_eproc.e_ppid
+      }
+    }
+    return out
   }
 
   // MARK: Host selection
 
   func autoAttachHost(candidatePids: [pid_t]) -> Bool {
+    if !hostBound { return true } // global preview: no host binding
     guard let caller = Self.guiCaller(candidatePids) else { return false }
     currentPid = caller.processIdentifier
     return stack(for: caller.processIdentifier).autoAttachHost(candidatePids: [caller.processIdentifier])
   }
 
   func attachExternalHost(appId: String, windowId: CGWindowID) throws {
+    if !hostBound { return } // global preview: explicit attach is a no-op
     guard let app = NSWorkspace.shared.runningApplications.first(where: { $0.bundleIdentifier == appId }) else {
       throw NSError(domain: "OneActHost", code: 404, userInfo: [NSLocalizedDescriptionKey: "Host app is not running."])
     }

@@ -780,7 +780,7 @@ export class ChromeExtensionTab {
   _startLivePreview() {
     if (this._live || !this.hudClient?.pipFrame) return;
     this._live = true;
-    const frameMs = Number(process.env.ONEACT_PREVIEW_FRAME_MS) || 250;
+    const frameMs = Number(process.env.ONEACT_PREVIEW_FRAME_MS) || 333;
     const loop = async () => {
       while (this._live) {
         const started = Date.now();
@@ -792,7 +792,9 @@ export class ChromeExtensionTab {
             if (state.status !== "pending") { this._takeoverMessage = null; this._lastActionAt = Date.now(); }
           }
           const shot = await this.bridge.call("captureScreenshot", {
-            sessionId: this.sessionId, providerTabId: this.providerTabId, format: "jpeg", quality: 62, maxWidth: 720,
+            // Same full-viewport capture as the action snapshots (no clip/scale): mixing two capture
+            // geometries made the card jump between sizes and showed blank margins.
+            sessionId: this.sessionId, providerTabId: this.providerTabId, format: "jpeg", quality: 60,
           });
           if (!this._live) break;
           await this.hudClient.pipFrame({ presentationId: this.presentationId, base64: shot.data });

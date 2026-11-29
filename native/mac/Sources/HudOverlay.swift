@@ -791,6 +791,10 @@ final class PIPStackController: NSObject {
     presentationOrder.first
   }
 
+  /// Global mode: show bottom-right of the screen without any host window (see PIPHostRouter).
+  var globalFloating = false
+  private var globalPositioned = false
+
   /// Per-host routing (PIPHostRouter): which presentations this host's stack owns.
   func owns(_ presentationId: String) -> Bool { cardsById[presentationId] != nil }
   var isEmpty: Bool { presentationOrder.isEmpty }
@@ -1255,6 +1259,13 @@ final class PIPStackController: NSObject {
       panel.order(.above, relativeTo: host.windowNumber)
     } else if externalHost != nil {
       refreshHostVisibility()
+    } else if globalFloating, let panel = panel {
+      // Product decision: one preview for all agents, bottom-right of the screen, above other
+      // windows while any agent is working; it disappears when the work completes.
+      if !globalPositioned { positionBottomRight(); globalPositioned = true }
+      panel.level = .floating
+      panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
+      panel.orderFrontRegardless()
     } else {
       // No registered host means no desktop-global overlay.
       panel?.orderOut(nil)

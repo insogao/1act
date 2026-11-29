@@ -8,6 +8,18 @@ struct HostRouterRegression {
     let app = NSApplication.shared
     app.setActivationPolicy(.accessory)
     MainActor.assumeIsolated {
+      if CommandLine.arguments.contains("--global") {
+        // Default mode: one global preview, shown while work runs, no host needed.
+        let router = PIPHostRouter()
+        precondition(router.autoAttachHost(candidatePids: [getpid()]), "global mode never needs a host")
+        router.upsertPresentation(presentationId: "g1", mode: "iab", title: "Global")
+        guard let w = app.windows.first(where: { $0.contentView is PIPStackContentView }) else { fatalError("global preview window missing") }
+        precondition(w.isVisible && w.level == .floating, "global preview must be visible above other windows while work runs")
+        router.removePresentation(presentationId: "g1")
+        precondition(!w.isVisible, "global preview must disappear when no work remains")
+        print("PASS: global preview shows while running and disappears after")
+        return
+      }
       let hosts = NSWorkspace.shared.runningApplications.filter { $0.activationPolicy == .regular && $0.processIdentifier != getpid() }
       guard hosts.count >= 2 else { print("SKIP: needs two running GUI apps"); exit(0) }
       let a = hosts[0].processIdentifier, b = hosts[1].processIdentifier
