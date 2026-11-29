@@ -104,12 +104,14 @@ try {
   });
   await check("Cmd+Shift+G, paste and Return work in a native open panel", async () => {
     await client.pressKey(app, "super+shift+g", { foreground: false });
-    await until(s => (s.text.match(/^\s*sheet\b/gm) ?? []).length === 2 && /textField.*\(focused\)/.test(s.text), "Go to Folder did not open");
+    // Modal-only AX output shows just the innermost sheet (Go to Folder), not the Open panel behind it.
+    await until(s => /sheet[^\n]*id="GoToWindow"/.test(s.text) && /textField.*\(focused\)/.test(s.text), "Go to Folder did not open");
     if (process.env.ONEACT_NATIVE_DEBUG) console.log("GO TO\n" + (await state()).text);
     await client.paste(app, target, { foreground: false });
     if (process.env.ONEACT_NATIVE_DEBUG) console.log("PASTED\n" + (await state()).text);
     await client.pressKey(app, "Return", { foreground: false });
-    await until(s => (s.text.match(/^\s*sheet\b/gm) ?? []).length === 1, "Go to Folder did not close");
+    await until(s => !/id="GoToWindow"/.test(s.text) && /^\s*sheet\b/m.test(s.text), "Go to Folder did not close");
+    if (process.env.ONEACT_NATIVE_DEBUG) console.log("AFTER GO TO\n" + (await state()).text);
     await client.click(app, index(await state(), 'button "Select test directory"'), { foreground: false });
     await until(s => s.text.includes(`Selected: ${fs.realpathSync(target)}`), "The panel did not select the intended directory");
   });
