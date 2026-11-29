@@ -120,7 +120,7 @@ You don't have to teach it 1Act — it finds it on its own.
 **或者自己装 / Or yourself** (macOS, Apple silicon)
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/insogao/1act/main/agent-skill/1act/scripts/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/insogao/1act/v1.0.0/agent-skill/1act/scripts/install.sh | sh
 ```
 
 或从 [Releases](https://github.com/insogao/1act/releases) 下载 `1Act-arm64.dmg`（已签名、已经过苹果公证）。
