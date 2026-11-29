@@ -161,30 +161,41 @@ function randomColor() {
   return GROUP_COLORS[Math.floor(Math.random() * GROUP_COLORS.length)];
 }
 
+// Group label = one fixed brand mark + 2–4 characters + an arrow pointing at the tabs, so it never
+// reads as a tab itself and leaves the tab strip to the real tabs. Chrome group titles are text only
+// (no custom images), so the brand mark is a character.
+const GROUP_MARK = "✦";
+function groupTitle(name) {
+  const raw = String(name || DEFAULT_GROUP_TITLE).replace(/^[^\p{L}\p{N}]+/u, "").trim() || DEFAULT_GROUP_TITLE;
+  // Prefer the first CJK run (up to 4 chars), else the first word (up to 10 chars).
+  const cjk = raw.match(/[\u2E80-\u9FFF\uF900-\uFAFF\uAC00-\uD7AF\u3040-\u30FF]+/u)?.[0];
+  const short = cjk ? [...cjk].slice(0, 4).join("") : [...raw.split(/\s+/)[0]].slice(0, 10).join("");
+  return `${GROUP_MARK} ${short} ›`;
+}
+
+/** A session's tabs are grouped only once it has two or more: one tab needs no group label. */
 async function ensureAgentTabGroup(sessionId, tabId) {
   const existingSet = agentTabsBySession.get(sessionId) || new Set();
-  const title = sessionGroupTitles.get(sessionId) || DEFAULT_GROUP_TITLE;
-
-  // Check if any existing tab in this session already belongs to a managed group
+  const title = groupTitle(sessionGroupTitles.get(sessionId));
+  const tab = await chrome.tabs.get(tabId);
+  const siblings = [];
   for (const existingId of existingSet) {
     if (existingId === tabId) continue;
     try {
       const t = await chrome.tabs.get(existingId);
+      if (t.windowId !== tab.windowId || leases.map.get(existingId)?.marked === "handoff") continue;
       if (t.groupId !== chrome.tabGroups.TAB_GROUP_ID_NONE && managedGroupIds.has(t.groupId)) {
         await chrome.tabs.group({ groupId: t.groupId, tabIds: [tabId] });
         return t.groupId;
       }
+      siblings.push(existingId);
     } catch {
       existingSet.delete(existingId);
     }
   }
+  if (!siblings.length) return null; // first tab of the session: no group yet
 
-  // Create a new colored tab group in the tab's window
-  const tab = await chrome.tabs.get(tabId);
-  const groupId = await chrome.tabs.group({
-    createProperties: { windowId: tab.windowId },
-    tabIds: [tabId],
-  });
+  const groupId = await chrome.tabs.group({ createProperties: { windowId: tab.windowId }, tabIds: [...siblings, tabId] });
   managedGroupIds.add(groupId);
   await chrome.tabGroups.update(groupId, { color: randomColor(), title });
   return groupId;
@@ -201,11 +212,25 @@ async function setSessionGroupTitle(sessionId, title) {
       const t = await chrome.tabs.get(tid);
       if (t.groupId !== chrome.tabGroups.TAB_GROUP_ID_NONE && managedGroupIds.has(t.groupId) && !updatedGroups.has(t.groupId)) {
         updatedGroups.add(t.groupId);
-        await chrome.tabGroups.update(t.groupId, { title: clean });
+        await chrome.tabGroups.update(t.groupId, { title: groupTitle(clean) });
       }
     } catch {
       // ignore
     }
+  }
+}
+
+/** A tab the user must act on (login, captcha) leaves the group and sits right of the user's
+ *  current tab as a normal full-width tab, so it is easy to find. Not activated: the user (or a
+ *  click on the 1Act preview/notification) brings it up. */
+async function bringTabToUser(tabId) {
+  const tab = await chrome.tabs.get(tabId);
+  if (tab.groupId !== chrome.tabGroups.TAB_GROUP_ID_NONE) await chrome.tabs.ungroup(tabId).catch(() => {});
+  const [active] = await chrome.tabs.query({ windowId: tab.windowId, active: true });
+  if (active && active.id !== tabId) {
+    const fresh = await chrome.tabs.get(tabId);
+    const index = fresh.index < active.index ? active.index : active.index + 1;
+    await chrome.tabs.move(tabId, { index }).catch(() => {});
   }
 }
 
@@ -491,7 +516,9 @@ async function handleRpc(method, params = {}) {
     case "requestUserTakeover": {
       const tabId=Number(params.providerTabId), l=leases.assert(tabId,sessionId);
       l.takeover={status:"pending",url:(await chrome.tabs.get(tabId)).url,reason:params.reason,message:params.message};
-      await leases.mark(tabId,sessionId,"handoff");return l.takeover;
+      await leases.mark(tabId,sessionId,"handoff");
+      await bringTabToUser(tabId).catch(()=>{});await sendFaviconBadge(tabId,"handoff");
+      return l.takeover;
     }
     case "takeoverStatus": return leases.assert(Number(params.providerTabId),sessionId).takeover || {status:"cancelled"};
     case "completeTakeover": {
@@ -535,9 +562,18 @@ async function handleRpc(method, params = {}) {
       const tabId = Number(params.providerTabId);
       const format = params.format || "jpeg";
       const quality = params.quality ?? 80;
+      // Live preview frames ask for a downscaled capture (maxWidth in CSS px) to keep them light.
+      let clip;
+      if (params.maxWidth) {
+        const m = await cdpSend(tabId, "Page.getLayoutMetrics", {});
+        const vp = m.cssVisualViewport || m.visualViewport;
+        const scale = vp?.clientWidth ? Math.min(1, Number(params.maxWidth) / vp.clientWidth) : 1;
+        if (scale < 1) clip = { x: vp.pageX, y: vp.pageY, width: vp.clientWidth, height: vp.clientHeight, scale };
+      }
       const res = await cdpSend(tabId, "Page.captureScreenshot", {
         format,
         ...(format === "jpeg" ? { quality } : {}),
+        ...(clip ? { clip, optimizeForSpeed: true } : {}),
       });
       return { data: res.data, format };
     }
@@ -749,6 +785,16 @@ function scheduleReconnect() {
 }
 
 chrome.alarms.create("oneact-keepalive", { periodInMinutes: 0.4 });
+// One-time cleanup: older versions renamed a waiting tab's group to a long "⏸ 需要你：…" label that
+// squeezed the real tab. Tabs that need the user now sit outside any group, so ungroup those.
+(async () => {
+  for (const g of await chrome.tabGroups.query({}).catch(() => [])) {
+    if (!String(g.title || "").startsWith("⏸ 需要你")) continue;
+    const tabs = await chrome.tabs.query({ groupId: g.id }).catch(() => []);
+    if (tabs.length) await chrome.tabs.ungroup(tabs.map((t) => t.id)).catch(() => {});
+  }
+})();
+
 chrome.alarms.create("oneact-turn-idle",{periodInMinutes:0.5});
 chrome.alarms.onAlarm.addListener((alarm) => {
   if(alarm.name==="oneact-turn-idle") {

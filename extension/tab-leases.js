@@ -17,7 +17,7 @@ export class TabLeases {
   for(const [id,l]of [...this.map]){if(l.sessionId!==session)continue;
    if(l.origin==='user'){this.map.delete(id);releasedTabIds.push(id);}
    else if(l.marked==='deliverable'){await this.chrome.tabs.ungroup(id);this.map.delete(id);releasedTabIds.push(id);}
-   else if(l.marked==='handoff'){const t=await this.chrome.tabs.get(id);if(t.groupId>=0)await this.chrome.tabGroups.update(t.groupId,{title:'⏸ 需要你：'+(l.takeover?.message||'继续处理').slice(0,35),color:'yellow'});l.marked=null;l.lastUsed=Date.now();}
+   else if(l.marked==='handoff'){const t=await this.chrome.tabs.get(id);if(t.groupId>=0)await this.chrome.tabGroups.update(t.groupId,{title:'✦ 需要你 ›',color:'yellow'});l.marked=null;l.lastUsed=Date.now();}
    else{await this.chrome.tabs.remove(id);this.map.delete(id);closedTabIds.push(id);}
   }await this.save();return {ok:true,closedTabIds,releasedTabIds};
  }

@@ -18,12 +18,14 @@
 
   function buildBadgeSvg(badge, faviconDataUrl) {
     const safeImg = faviconDataUrl
-      ? `<image href="${faviconDataUrl}" x="0" y="0" width="32" height="32" opacity="${badge === "active" ? "0.3" : "1"}" />`
-      : `<rect x="2" y="2" width="28" height="28" rx="6" fill="#334155" opacity="${badge === "active" ? "0.4" : "1"}" />`;
+      ? `<image href="${faviconDataUrl}" x="0" y="0" width="32" height="32" />`
+      : `<rect x="2" y="2" width="28" height="28" rx="6" fill="#334155" />`;
 
+    // Keep the site's own icon recognizable; 1Act state is a small corner dot
+    // (violet = AI working, yellow = needs you, green = ready for you).
     let overlay = "";
     if (badge === "active") {
-      overlay = `<path d="M9 5 L9 25 L14.8 19.6 L18.6 27.2 L21.8 25.6 L18.0 18.2 L25.2 18.2 Z" fill="black" stroke="white" stroke-width="1.8" stroke-linejoin="round" />`;
+      overlay = `<circle cx="24" cy="24" r="7" fill="#8b5cf6" stroke="white" stroke-width="2" />`;
     } else if (badge === "deliverable") {
       overlay = `<circle cx="24" cy="24" r="7" fill="#22c55e" stroke="white" stroke-width="2" />`;
     } else if (badge === "handoff") {
