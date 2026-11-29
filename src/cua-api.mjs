@@ -200,6 +200,8 @@ export function createCuaApi({
     };
     return wrapRecorded(api,{runtime:'1act-native',geometry:async target=>{
       const meta=await macClient.request('record_metadata',{app:bundleId,elementIndex:Number.isInteger(target)?target:undefined});
+      // The native layer reports window ids as strings; record_start needs an integer.
+      if(meta.windowId!=null) meta.windowId=Number(meta.windowId);
       if(Array.isArray(target)) { meta.screenPoint=target; meta.windowPoint=[target[0]-meta.windowFrame.x,target[1]-meta.windowFrame.y]; }
       return meta;
     }});
