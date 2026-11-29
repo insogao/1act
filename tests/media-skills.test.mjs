@@ -4,6 +4,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
+// Keep the user's real ~/.1act skills out of registry assertions.
+process.env.ONEACT_RUNTIME_DIR ||= fs.mkdtempSync(path.join(os.tmpdir(), '1act-media-test-'));
 const load = (name) => import(`../${name}`);
 test('shared blocks select MP4 by bitrate then pixels and original photos', async () => {
   const { selectBestVariant } = await load('extension/media/blocks.js');
