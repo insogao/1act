@@ -1045,9 +1045,10 @@ final class PIPStackController: NSObject {
       promoteToLead(presentationId)
       layoutStack()
     } else {
-      // A plain click on the lead card does NOT reveal the target. The preview floats over the
-      // host (often over its composer/send button), so a stray click used to raise Chrome or
-      // the target app mid-task. Revealing the target requires the explicit Focus button.
+      // A click (not a drag: drags past 4 pt never reach here) on the lead card is the user's
+      // explicit gesture to see the real window, like the Focus button. Earlier raises during
+      // tasks were attributed to Codex's own CUA, not to this click (see investigation doc).
+      handleCardFocus(presentationId: presentationId)
     }
   }
 
