@@ -1,3 +1,4 @@
+import { createUserScripts } from "./user-scripts.js";
 import { runMedia } from "./media/registry.js";
 /**
  * 1Act MV3 Chrome Extension Background Service Worker.
@@ -36,6 +37,39 @@ const tabLeases = new Map(); // tabId -> { sessionId, origin: "agent"|"user", ma
 const mutedByUs = new Set(); // tabIds muted by this extension
 const unseenFinalizedBadges = new Map(); // tabId -> "deliverable"|"handoff"
 const cursorWaiters = new Map(); // moveSequence -> { resolve, timer }
+
+// User-script requests use correlated events; only the daemon broker supplies replies.
+const userScriptReplies = new Map();
+const userScripts = createUserScripts(chrome, {
+  request: data => new Promise((resolve, reject) => {
+    if (!ws || ws.readyState !== WebSocket.OPEN) { reject(new Error("Skill broker disconnected")); return; }
+    const requestId = crypto.randomUUID();
+    const timer = setTimeout(() => { userScriptReplies.delete(requestId); reject(new Error("Skill broker timed out")); }, 15000);
+    userScriptReplies.set(requestId, { resolve, reject, timer });
+    sendWsEvent("skill_userscript_call", { ...data, requestId });
+  }),
+  evaluate: async (tabId, code, expectedUrl) => {
+    const { frameTree } = await cdpSend(tabId, "Page.getFrameTree");
+    if (frameTree.frame.url !== expectedUrl) throw new Error("Tab navigated before injection");
+    const { executionContextId } = await cdpSend(tabId, "Page.createIsolatedWorld", {
+      frameId: frameTree.frame.id, worldName: "1act-user-script-fallback", grantUniveralAccess: false,
+    });
+    const result = await cdpSend(tabId, "Runtime.evaluate", {
+      contextId: executionContextId,
+      expression: `(() => { if (location.href !== ${JSON.stringify(expectedUrl)}) throw new Error('Tab navigated before injection'); return (async () => {\n${code}\n})(); })()`,
+      awaitPromise: true, returnByValue: true,
+    });
+    if (result.exceptionDetails) throw new Error(result.exceptionDetails.text || "User script failed");
+    return result.result?.value;
+  },
+});
+chrome.runtime.onUserScriptMessage?.addListener((msg, sender, sendResponse) => {
+  userScripts.message(msg, sender).then(result => sendResponse({ ok: true, result }),
+    error => sendResponse({ ok: false, error: error.message }));
+  return true;
+});
+// Registrations survive worker suspension; reload/update clears them. Restore desired state.
+void userScripts.reconcile().catch(() => {}); // Toggle-off is surfaced by status/register RPCs.
 
 // Track observed tabs (active tab in a focused normal window)
 let focusedWindowId = chrome.windows.WINDOW_ID_NONE;
@@ -262,6 +296,18 @@ async function findTargetWindowId() {
 
 async function handleRpc(method, params = {}) {
   switch (method) {
+    case "userScriptsStatus": return userScripts.status();
+    case "userScriptsRegister": return userScripts.register(params);
+    case "userScriptsUnregister": return userScripts.unregister(params);
+    case "userScriptsExecute": return userScripts.execute(params);
+    case "userScriptsReply": {
+      const pending = userScriptReplies.get(params.requestId);
+      if (!pending) throw new Error("Unknown user-script request");
+      clearTimeout(pending.timer); userScriptReplies.delete(params.requestId);
+      if (params.error) pending.reject(new Error(String(params.error)));
+      else pending.resolve(params.result);
+      return { ok: true };
+    }
     case "ping":
       return { ok: true, extensionId: chrome.runtime.id, version: chrome.runtime.getManifest().version };
 
@@ -646,7 +692,7 @@ function scheduleReconnect() {
 
 chrome.alarms.create("oneact-keepalive", { periodInMinutes: 0.4 });
 chrome.alarms.onAlarm.addListener((alarm) => {
-  if (alarm.name === "oneact-keepalive") connectBridge();
+  if (alarm.name === "oneact-keepalive") { connectBridge(); void userScripts.reconcile().catch(() => {}); }
 });
 
 refreshObservedState();
