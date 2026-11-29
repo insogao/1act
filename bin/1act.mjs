@@ -113,7 +113,9 @@ function callerSession() {
       }
     }
   } catch {
-    // keep default
+    // Sandboxed agent shells (e.g. WorkBuddy) cannot run ps: let the daemon resolve the caller
+    // from our parent pid instead of merging every such agent into "default".
+    cachedSession = { session: "default", label: "default", sessionPid: process.ppid };
   }
   return cachedSession;
 }

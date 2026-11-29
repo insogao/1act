@@ -10,6 +10,26 @@ import { BrowserRuntime } from "./browser-runtime.mjs";
 import { MacComputerUseClient } from "./mac-client.mjs";
 import { BusyError, BusyLock } from "./busy-lock.mjs";
 import { CuaReplEngine } from "./repl-engine.mjs";
+import { execFileSync } from "node:child_process";
+import { callerProcessChain } from "./presentation-host.mjs";
+
+// Same rule as the CLI's callerSession(): nearest ancestor that is not a shell or Node wrapper.
+// Used when the CLI could not run ps itself (sandboxed agent shells).
+const SESSION_SKIP = new Set(["sh", "bash", "zsh", "fish", "dash", "ksh", "tcsh", "login", "env", "node", "timeout", "sudo", "script", "xargs", "npx", "npm", "1act", "sandbox-cli", "sandbox-exec"]);
+const sessionByPid = new Map();
+function resolveSessionFromPid(startPid) {
+  if (sessionByPid.has(startPid)) return sessionByPid.get(startPid);
+  let found = null;
+  try {
+    for (const pid of callerProcessChain(startPid)) {
+      const name = path.basename(execFileSync("/bin/ps", ["-o", "comm=", "-p", String(pid)], { encoding: "utf8", timeout: 1000 }).trim()).replace(/^-/, "");
+      if (name && !SESSION_SKIP.has(name)) { found = `${name}:${pid}`; break; }
+    }
+  } catch {}
+  if (sessionByPid.size > 500) sessionByPid.clear();
+  sessionByPid.set(startPid, found);
+  return found;
+}
 
 export function getRuntimeDir() {
   return process.env.ONEACT_RUNTIME_DIR || path.join(os.homedir(), ".1act", "runtime");
@@ -129,7 +149,9 @@ export async function startDaemon({ runtimeDir = getRuntimeDir() } = {}) {
         }
 
         resetIdleTimer();
-        const session = String(req.params?.session || "default");
+        let session = String(req.params?.session || "default");
+        if (session === "default" && Number.isInteger(req.params?.sessionPid)) session = resolveSessionFromPid(req.params.sessionPid) || session;
+        if (process.env.ONEACT_DEBUG_HOST) fs.appendFileSync(process.env.ONEACT_DEBUG_HOST, JSON.stringify({ t: Date.now(), method: req.method, session, sessionPid: req.params?.sessionPid, callerPids: req.params?.callerPids }) + "\n");
         const label = String(req.params?.label || session);
         turnCalls.set(session,Date.now());
         if (req.method === "status") {
