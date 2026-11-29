@@ -380,7 +380,7 @@ export function createCuaApi({
 
     /**
      * X (Twitter) media skill, executed inside the user's Chrome by the 1Act extension.
-     * resolveMedia(url) -> { id, user, text, items: [{ kind, url, filename, bitrate? }] }
+     * resolveMedia(url) -> { id, user, text, items: [{ kind, url, filename, bitrate?, fromQuote, sourcePostId }] }
      * downloadMedia(url, { kinds?: ["video","animated_gif","photo"], subdir? }) ->
      *   { id, user, files: [{ kind, filename, state, path }] } saved under Downloads/<subdir>.
      */
@@ -390,7 +390,7 @@ export function createCuaApi({
         const result = await browserRuntime.extensionBridge.call("xMediaResolve", { url: String(postUrl) }, { timeoutMs: 30_000 });
         maybeEmitText(
           `X post ${result.id} (@${result.user}): ${result.items.length} media item(s)\n` +
-            result.items.map((it) => `  ${it.kind}${it.bitrate ? ` ${Math.round(it.bitrate / 1000)} kbps` : ""}: ${it.filename}`).join("\n"),
+            result.items.map((it) => `  ${it.kind}${it.fromQuote ? ` (quote ${it.sourcePostId})` : ""}${it.bitrate ? ` ${Math.round(it.bitrate / 1000)} kbps` : ""}: ${it.filename}`).join("\n"),
           options
         );
         return result;

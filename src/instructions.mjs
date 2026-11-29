@@ -79,9 +79,11 @@ tab.evaluate(expression: string): Promise<any>; // runs JS in the page (awaits p
 ### Skills: X (Twitter) media
 Runs inside the user's real Chrome through the 1Act extension; one user-requested post at a time, public posts only.
 \`\`\`typescript
-await cua.x.resolveMedia("https://x.com/<user>/status/<id>"); // { id, user, text, items: [{ kind: "video"|"animated_gif"|"photo", url, filename, bitrate? }] }
+await cua.x.resolveMedia("https://x.com/<user>/status/<id>"); // { id, user, text, items: [{ kind: "video"|"animated_gif"|"photo", url, filename, bitrate?, fromQuote: boolean, sourcePostId: string }] }
 await cua.x.downloadMedia(postUrl, { kinds?: ["video"], subdir?: "1Act/X" }); // saves via Chrome Downloads -> { files: [{ state, path }] }
 \`\`\`
+
+Photos use name=orig and matching extensions; GIFs are MP4. Mixed media retains post order. Quoted media is included with fromQuote=true and a _quote_<sourcePostId> filename suffix. Resolution fails for unavailable media or posts without media. Removed/protected/sensitive/age-restricted posts may share an indistinguishable public-endpoint error; no authenticated fallback is used.
 
 ### Multiple agents
 Each calling agent gets its own JS bindings (set \`ONEACT_SESSION\` to choose the session explicitly). Calls from different agents run one at a time; if another agent holds 1Act you see \`[1act] busy: …\` on stderr and your call runs automatically when it is free — do not retry. \`1act status\` shows who holds 1Act and the queue. Only touch tabs you created.

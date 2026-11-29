@@ -450,3 +450,10 @@ AX 降噪（对应第二轮“1Act 字符量约为 Codex 两倍”）：
 - 未验证：文件内容本身（读取 `~/Downloads` 被 macOS 隐私保护拦截，未替用户批准系统提示）；图片/GIF/多媒体帖子；受保护或已删除帖子的报错；TikTok。
 - 子代理实测（Gemini 4 Hydrogen，经 delegate_task，只给用户原话和 SKILL.md）：一次成功下载 `NASA_2124940993489162256.mp4`（1920×1080，10.4 Mbps，complete）。它反馈两点困惑：首次 `js` 调用没看到 API 说明（说明每个守护进程会话只打印一次，已被之前的调用用掉）；`resolveMedia` 不打印结果。已加 `1act docs` 命令随时打印 API 说明、SKILL.md 首段提示先运行它；`resolveMedia` 改为打印摘要。窗口层级记录中 Chrome 未到最上层。
 - 导航等待：Chrome 标签的 click、Return、back、forward 之后，若 0.7 秒内开始导航则等待加载完成（≤10 秒）。复测：点击 example.com 的 “Learn more” 后立即 `getAXState()`，已是 IANA “Example Domains” 页面。扩展 `getTabMeta` 新增 `status` 字段。
+
+
+### X 媒体下载覆盖补强（2026-11-29，独立 Node 检查）
+
+此前“图片/GIF/多媒体帖子未验证”的条目已有新证据：[详细记录及开放边界](2026-11-29-x-media.md)。仅用 Node 导入仓库扩展解析器并请求公开 embed 数据，无 Chrome 操作、扩展重载、下载或 Codex CUA。单图、双图、四图、GIF→MP4、混合图/视频、引用 NASA 图像和单视频均解析正确，返回媒体 URL 的单次 HEAD 为 200 且 content-type 匹配；引用媒体新增 `fromQuote`、`sourcePostId` 和文件名 quote 标识。图片格式/编号、受保护/敏感/墓碑/空结果错误，以及照片/GIF 按钮重渲染去重由确定性测试覆盖。
+
+开放项更新：真实受保护账户样例、用户 Chrome 中新按钮行为和最终下载文件解码仍未验证；公开 embed 不区分删除、保护和部分敏感限制，因此只报告可知范围，不声称可下载所有受限帖子。旧 GIF 样例已 tombstone、两个引用样例只有文字等反例保留在 evidence JSON 中。TikTok 不在本次范围。

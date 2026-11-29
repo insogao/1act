@@ -88,3 +88,8 @@ await cua.x.downloadMedia("https://x.com/NASA/status/2125641758432284978"); // b
 ```
 
 On x.com the extension also adds a "Download media (1Act)" button to posts with video, GIFs or photos. One post per user request; no bulk crawling. Protected, removed or restricted posts fail with a clear error; report it instead of trying other sources. To collect post links from a page, use `tab.evaluate(...)` (the AX tree does not include link URLs).
+
+
+Resolution returns `{ id, user, text, items }`. Each item has `kind` (`photo`, `video`, or `animated_gif`), `url`, `filename`, `fromQuote`, `sourcePostId`, and optional `bitrate`. Photos use original-size URLs (`name=orig`) and matching file extensions; GIFs download as MP4. Multi-photo and mixed posts retain media order with numbered filenames. Quoted media is included, marked `fromQuote: true`, with `_quote_<sourcePostId>` in its filename; `sourcePostId` identifies the actual media source. Downloads preserve these fields in `files`.
+
+The button is attached to the current action bar and is restored after re-render without duplicates. Resolution fails rather than silently returning incomplete media when an advertised item is unavailable or has no MP4 variant. Posts without media fail explicitly. The public embed service can return the same tombstone, empty body, or denial for removed, protected, and sensitive/age-restricted posts; 1Act reports that ambiguity and never uses cookies, authenticated API fallbacks, or automatic sensitive-content reveal. Publicly served sensitive media can resolve, but login-only media cannot. External cards, livestreams/HLS-only media, reply-parent media, and bulk downloads are outside this skill.
