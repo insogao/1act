@@ -25,14 +25,17 @@
   }
 
   function decorate(article) {
-    if (article.hasAttribute(MARK) || !hasMedia(article)) return;
+    if (!hasMedia(article)) return;
     const bar = article.querySelector('[role="group"]');
     const url = postUrl(article);
     if (!bar || !url) return;
-    article.setAttribute(MARK, "1");
+    const existing = bar.querySelector(`button[${MARK}]`);
+    if (existing?.getAttribute(MARK) === url) return;
+    existing?.remove();
 
     const button = document.createElement("button");
     button.type = "button";
+    button.setAttribute(MARK, url);
     button.setAttribute("aria-label", "Download media (1Act)");
     button.title = "Download media (1Act)";
     button.innerHTML = `${ICON}<span style="margin-left:4px;font-size:13px"></span>`;
