@@ -47,6 +47,7 @@ void leases.ready.then(async()=>{
     const tab=await chrome.tabs.get(tabId).catch(()=>null);if(tab?.groupId>=0)managedGroupIds.add(tab.groupId);
   }
 });
+const recordingTabs = new Set();
 const cursorWaiters = new Map(); // moveSequence -> { resolve, timer }
 
 // User-script requests use correlated events; only the daemon broker supplies replies.
@@ -250,6 +251,7 @@ async function restoreMute(tabId) {
 
 // --- Simulated Cursor Control ---
 async function animateCursorOnTab(tabId, x, y, { pulseClick = false } = {}) {
+  if(recordingTabs.has(tabId)) return;
   const observed = await isTabObserved(tabId);
   if (!observed) return; // Zero-wait bypass for unobserved background tabs
 
@@ -408,6 +410,21 @@ async function handleRpc(method, params = {}) {
       return { ok: true };
     }
 
+    case "setRecordingCursor": {
+      const tabId=Number(params.providerTabId);
+      if(params.recording) {
+        recordingTabs.add(tabId);
+        await chrome.tabs.sendMessage(tabId,{type:'AGENT_CURSOR_STATE',state:{isVisible:false}}).catch(()=>{});
+      } else recordingTabs.delete(tabId);
+      return {ok:true};
+    }
+    case "selectRecordingTab": {
+      const tab = await chrome.tabs.get(Number(params.providerTabId));
+      const window = await chrome.windows.get(tab.windowId);
+      if(window.state === 'minimized') throw new Error('Recording target is minimized; refusing restore');
+      await chrome.tabs.update(tab.id, { active: true });
+      return {ok:true};
+    }
     case "focusTab": {
       const tabId = Number(params.providerTabId);
       const tab = await chrome.tabs.get(tabId);

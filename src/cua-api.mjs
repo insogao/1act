@@ -1,3 +1,4 @@
+import { ActionRecorder } from "./action-recorder.mjs";
 import { pageExpression } from './page-expressions.mjs';
 import fs from "node:fs";
 import { createSkillRegistry } from "./skill-registry.mjs";
@@ -16,6 +17,52 @@ export function createCuaApi({
   runtimeDir,
   surfaces = { computer: true, browser: true },
 }) {
+  const recorder = new ActionRecorder();
+  let recordingDescriptor;
+  const targets = new WeakMap();
+  const actionTypes = {click:'click',drag:'move',scroll:'scroll',paste:'type',typeText:'type',setValue:'type',selectText:'key',pressKey:'key',goto:'navigate',back:'navigate',forward:'navigate',reload:'navigate',performSecondaryAction:'click'};
+  const wrapRecorded = (api, descriptor) => {
+    targets.set(api, descriptor);
+    for (const [method,type] of Object.entries(actionTypes)) {
+      if (!api[method]) continue;
+      const original=api[method];
+      api[method]=async (...args) => {
+        if(!recorder.active) return original(...args);
+        let geometry={};
+        try { geometry=await descriptor.geometry(args[0]); } catch(error) { geometry={geometryError:error.message}; }
+        const event={type,method,targetId:api.id,runtime:descriptor.runtime,...geometry,
+          wallTimeMs:Date.now(),monotonicMs:performance.now()};
+        descriptor.currentEvent=event;
+        try { const result=await original(...args); recorder.append({...event,status:'ok',completedAt:Date.now()}); return result; }
+        catch(error) { recorder.append({...event,status:'error',error:error.message}); throw error; }
+        finally { descriptor.currentEvent=null; }
+      };
+    }
+    return api;
+  };
+  const browserGeometry=async(tab,target)=>{
+    const res=await tab.cdp('Runtime.evaluate',{expression:'JSON.stringify({x:screenX,y:screenY,ow:outerWidth,oh:outerHeight,iw:innerWidth,ih:innerHeight,dpr:devicePixelRatio,visible:document.visibilityState})',returnByValue:true});
+    const g=JSON.parse(res.result.value);
+    const meta=await tab._tabMeta();
+    const apps=await macClient.listApps();
+    const windows=(apps.find(a=>a.id==='com.google.Chrome')?.windows||[]).filter(w=>w.title===meta.title && Math.abs(w.bounds.X-g.x)<4 && Math.abs(w.bounds.Y-g.y)<4 && Math.abs(w.bounds.Width-g.ow)<4 && Math.abs(w.bounds.Height-g.oh)<4);
+    if(windows.length!==1) throw new Error('Cannot uniquely bind browser window for recording');
+    const w=windows[0], b=w.bounds;
+    const frame={x:Number(b.X),y:Number(b.Y),width:Number(b.Width),height:Number(b.Height)};
+    let point,elementBounds,entry;
+    if(Number.isInteger(target)) {
+      entry=tab.elementMap.get(target);
+      if(entry) {
+        const {model}=await tab.cdp('DOM.getBoxModel',{backendNodeId:entry.backendDOMNodeId});
+        const q=model.content; const xs=[q[0],q[2],q[4],q[6]],ys=[q[1],q[3],q[5],q[7]];
+        elementBounds={x:Math.min(...xs),y:Math.min(...ys),width:Math.max(...xs)-Math.min(...xs),height:Math.max(...ys)-Math.min(...ys)};
+        point=[elementBounds.x+elementBounds.width/2,elementBounds.y+elementBounds.height/2];
+      }
+    } else if(Array.isArray(target)) point=target;
+    const border=(g.ow-g.iw)/2;
+    const windowPoint=point && [point[0]+border,point[1]+g.oh-g.ih-border];
+    return {windowId:w.id,windowFrame:frame,scale:g.dpr,windowPoint,screenPoint:windowPoint&&[frame.x+windowPoint[0],frame.y+windowPoint[1]],elementBounds,elementBoundsSpace:'viewport-css-points',role:entry?.role,label:entry?.name,visible:g.visible};
+  };
   const diffTracker = new AXDiffTracker();
   let docEmitted = false;
   let browserDocEmitted = false;
@@ -69,7 +116,7 @@ export function createCuaApi({
       return { formatted, screenshotBytes, raw: res };
     };
 
-    return {
+    const api = {
       readonly_appId: bundleId,
       get id() {
         return bundleId;
@@ -129,6 +176,11 @@ export function createCuaApi({
         await macClient.performSecondaryAction(bundleId, elementIndex, action);
       },
     };
+    return wrapRecorded(api,{runtime:'1act-native',geometry:async target=>{
+      const meta=await macClient.request('record_metadata',{app:bundleId,elementIndex:Number.isInteger(target)?target:undefined});
+      if(Array.isArray(target)) { meta.screenPoint=target; meta.windowPoint=[target[0]-meta.windowFrame.x,target[1]-meta.windowFrame.y]; }
+      return meta;
+    }});
   };
 
   const bindBrowserTab = (managedTab) => {
@@ -142,7 +194,7 @@ export function createCuaApi({
       }
     };
 
-    return {
+    const api = {
       get id() {
         return managedTab.id;
       },
@@ -252,9 +304,53 @@ export function createCuaApi({
         return managedTab.close();
       },
     };
+    const descriptor={runtime:'1act-extension',prepare:()=>managedTab.bridge.call('selectRecordingTab',{sessionId:managedTab.sessionId,providerTabId:managedTab.providerTabId}),geometry:target=>browserGeometry(managedTab,target),cursor:recording=>managedTab.bridge.call('setRecordingCursor',{sessionId:managedTab.sessionId,providerTabId:managedTab.providerTabId,recording})};
+    if(typeof managedTab.cdp==='function') {
+      const cdp=managedTab.cdp.bind(managedTab);
+      managedTab.cdp=async(method,params)=>{
+        if(descriptor.currentEvent && ['Input.dispatchMouseEvent','Input.dispatchKeyEvent','Input.insertText'].includes(method) && !descriptor.currentEvent.dispatchedAt && (params.type==='mousePressed' || params.type==='mouseWheel' || params.type==='keyDown' || method==='Input.insertText')) {
+          descriptor.currentEvent.dispatchedAt=Date.now();
+          descriptor.currentEvent.wallTimeMs=Date.now();
+          descriptor.currentEvent.monotonicMs=performance.now();
+        }
+        return cdp(method,params);
+      };
+    }
+    return wrapRecorded(api,descriptor);
   };
 
   const cua = {
+    recording: {
+      async start({target,outputDir}={}) {
+        if(recorder.active) throw new Error('A recording is already active');
+        const descriptor=targets.get(target);
+        if(!descriptor) throw new Error('recording.start requires a bound 1Act tab or app');
+        await descriptor.prepare?.();
+        const geometry=await descriptor.geometry();
+        if(geometry.visible && geometry.visible!=='visible') throw new Error('Recording requires the selected tab in its background window');
+        outputDir ||= path.join(runtimeDir || screenshotDir,'recordings',String(Date.now()));
+        fs.mkdirSync(outputDir,{recursive:true,mode:0o700});
+        await descriptor.cursor?.(true);
+        let capture;
+        try { capture=await macClient.request('record_start',{windowId:geometry.windowId,path:path.join(outputDir,'raw.mp4')},{timeoutMs:30000}); }
+        catch(error) { await descriptor.cursor?.(false); throw error; }
+        recordingDescriptor=descriptor;
+        try { await recorder.start({outputDir,targetId:target.id,...capture}); }
+        catch(error) { await macClient.request('record_stop'); await descriptor.cursor?.(false); recordingDescriptor=null; throw error; }
+        return {startedAt:capture.startedAt,videoPath:capture.videoPath,outputDir};
+      },
+      async stop() {
+        if(!recorder.active) throw new Error('No active recording');
+        let capture;
+        try { capture=await macClient.request('record_stop',{}, {timeoutMs:30000}); }
+        catch(error) { await recorder.stop({captureError:error.message}); throw error; }
+        finally {
+          await recordingDescriptor?.cursor?.(false).catch(()=>{});
+          recordingDescriptor=null;
+        }
+        return recorder.stop(capture);
+      }
+    },
     user: {
       async openTabs() { return (await browserRuntime.listTabs("chrome")).filter(t => !t.sessionControlled); },
       async claimTab(tab) { return bindBrowserTab(await browserRuntime.claimChromeTab(Number(tab?.providerTabId || String(tab?.id || tab).replace("chrome-tab-", "")))); },

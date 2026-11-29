@@ -17,6 +17,7 @@ struct CachedElement {
 /// - Automatic clipboard snapshot & restore on paste()
 /// - Turn-end completion lifecycle (`turnEnded`) triggering 30s checkmark fadeout
 final class MacComputerUseEngine: @unchecked Sendable {
+  var actionRecorder: ActionWindowRecorder?
   private var elementCache: [String: [Int: CachedElement]] = [:]
   private var appWindowFrameCache: [String: CGRect] = [:]
   private var targetWindows: [String: AXUIElement] = [:]
@@ -95,6 +96,23 @@ final class MacComputerUseEngine: @unchecked Sendable {
       "platform": "darwin",
       "frontmostPID": Int(NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0)
     ]
+  }
+
+  /// Read-only recorder metadata; never launches, restores or raises a window.
+  func recordingMetadata(appQuery: String, elementIndex: Int?) throws -> [String: Any] {
+    guard let app = findRunningApp(appQuery), let bundle = app.bundleIdentifier,
+          let window = targetWindows[bundle], !isMinimized(window),
+          let id = windowID(window, pid: app.processIdentifier), let frame = axFrame(window) else {
+      throw NSError(domain: "1ActRecording", code: 1, userInfo: [NSLocalizedDescriptionKey: "Recorder needs a known non-minimized window; getAXState first"])
+    }
+    func rect(_ r: CGRect) -> [String: Double] { ["x": Double(r.minX), "y": Double(r.minY), "width": Double(r.width), "height": Double(r.height)] }
+    var result: [String: Any] = ["windowId": Int(id), "windowFrame": rect(frame)]
+    if let idx = elementIndex, let el = elementCache[bundle]?[idx] {
+      if let r = axFrame(el.element) { result["elementBounds"] = rect(r); result["screenPoint"] = [Double(r.midX), Double(r.midY)]; result["windowPoint"] = [Double(r.midX-frame.minX), Double(r.midY-frame.minY)] }
+      result["role"] = el.role
+      result["label"] = axString(el.element, kAXTitleAttribute as String) ?? axString(el.element, kAXDescriptionAttribute as String) ?? ""
+    }
+    return result
   }
 
   func listApps() -> [[String: Any]] {

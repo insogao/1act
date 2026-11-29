@@ -47,6 +47,9 @@ Dynamic skills: 1act skill new NAME --site HOST, run/test, edit and rerun live w
 - Native plain-text paste uses routed Unicode input without changing the system clipboard. HTML paste uses and restores the clipboard.
 - Do not add manual \`setTimeout\` waits between actions and \`getAXState()\`; the runtime automatically waits for UI settle.
 
+### Action recording
+Use \`cua.recording.start({target: tabOrApp, outputDir?})\` then \`cua.recording.stop()\` for a background window MP4, timeline JSON and OpenScreen pointer track. Native targets need a known non-minimized window. Chrome selects the recording tab without focusing its window. Journal scope and limitations: docs/demo-video.md.
+
 ### Shared Target API (both \`App\` and \`Tab\`)
 \`\`\`typescript
 getAXState(options?: { emit?: boolean; disableDiffing?: boolean }): Promise<string>;

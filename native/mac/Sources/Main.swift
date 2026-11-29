@@ -544,6 +544,17 @@ final class OneActAppDelegate: NSObject, NSApplicationDelegate, UNUserNotificati
           var perms = engine.checkPermissions()
           perms["socketPath"] = activeSocket
           out = perms
+        case "record_metadata":
+          out = try engine.recordingMetadata(appQuery: p.str("app") ?? "", elementIndex: p.int("elementIndex"))
+        case "record_start":
+          guard engine.actionRecorder == nil else { throw NSError(domain: "1ActRecording", code: 1, userInfo: [NSLocalizedDescriptionKey: "Recording already active"]) }
+          let recorder = ActionWindowRecorder()
+          out = try recorder.start(windowId: CGWindowID(p.int("windowId") ?? 0), path: p.str("path") ?? "")
+          engine.actionRecorder = recorder
+        case "record_stop":
+          guard let recorder = engine.actionRecorder else { throw NSError(domain: "1ActRecording", code: 1, userInfo: [NSLocalizedDescriptionKey: "No recording active"]) }
+          out = try recorder.stop()
+          engine.actionRecorder = nil
         case "list_apps":
           out = engine.listApps()
         case "launch_app":
