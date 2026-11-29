@@ -20,6 +20,7 @@ final class PIPStackCard {
   var windowId: CGWindowID?
   var appIcon: NSImage?
   var aspectRatio: CGFloat = 16.0 / 10.0
+  var takeoverMessage: String?
   var completed: Bool = false
   var expireWorkItem: DispatchWorkItem?
   /// True until the card has been laid out once, so it can "land" on top of the stack.
@@ -364,6 +365,17 @@ final class PIPStackContentView: NSView {
     target: self,
     action: #selector(handleZoomButtonClicked)
   )
+  private lazy var takeoverButton: NSButton = {
+    let b = NSButton(title: "去处理", target: self, action: #selector(handleTakeover))
+    b.bezelStyle = .rounded; b.contentTintColor = .systemOrange; b.isHidden = true
+    return b
+  }()
+  private lazy var takeoverDoneButton: NSButton = {
+    let b = NSButton(title: "完成", target: self, action: #selector(handleTakeoverDone))
+    b.bezelStyle = .rounded; b.isHidden = true; return b
+  }()
+  @objc private func handleTakeover() { controller?.focusLeadCard() }
+  @objc private func handleTakeoverDone() { controller?.completeLeadTakeover() }
   private let targetBadgeView = PIPTargetBadgeView(frame: .zero)
 
   private var trackingArea: NSTrackingArea?
@@ -479,6 +491,8 @@ final class PIPStackContentView: NSView {
     targetBadgeView.alphaValue = 0
     targetBadgeView.isHidden = true
 
+    addSubview(takeoverButton)
+    addSubview(takeoverDoneButton)
     addSubview(focusButton)
     addSubview(hideButton)
     addSubview(zoomButton)
@@ -507,6 +521,12 @@ final class PIPStackContentView: NSView {
 
     // Two 22x22 pt buttons at top-right of lead card (8pt inset so the outer top-right corner rim stays easy to resize!)
     hideButton.frame = NSRect(x: leadRect.maxX - 30, y: leadRect.maxY - 30, width: 22, height: 22)
+    takeoverButton.frame = NSRect(x: leadRect.minX + 12, y: leadRect.midY - 12, width: 80, height: 28)
+    takeoverDoneButton.frame = NSRect(x: leadRect.minX + 96, y: leadRect.midY - 12, width: 64, height: 28)
+    takeoverButton.isHidden = controller?.leadNeedsTakeover != true
+    takeoverDoneButton.isHidden = takeoverButton.isHidden
+    takeoverButton.layer?.zPosition = 980
+    takeoverDoneButton.layer?.zPosition = 980
     focusButton.frame = NSRect(x: leadRect.maxX - 56, y: leadRect.maxY - 30, width: 22, height: 22)
     zoomButton.frame = NSRect(x: leadRect.maxX - 82, y: leadRect.maxY - 30, width: 22, height: 22)
     zoomButton.toolTip = (controller?.maxDisplaySize ?? 200) < 300 ? "Enlarge preview" : "Reduce preview"
@@ -545,14 +565,14 @@ final class PIPStackContentView: NSView {
       focusButton.animator().alphaValue = visible ? 1.0 : 0.0
       hideButton.animator().alphaValue = visible ? 1.0 : 0.0
       zoomButton.animator().alphaValue = visible ? 1.0 : 0.0
-      targetBadgeView.animator().alphaValue = visible ? 1.0 : 0.0
+      targetBadgeView.animator().alphaValue = (visible || controller?.leadNeedsTakeover == true) ? 1.0 : 0.0
     }, completionHandler: { [weak self] in
       DispatchQueue.main.async {
         guard let self = self, !self.controlsVisible else { return }
         self.focusButton.isHidden = true
         self.hideButton.isHidden = true
         self.zoomButton.isHidden = true
-        self.targetBadgeView.isHidden = true
+        self.targetBadgeView.isHidden = self.controller?.leadNeedsTakeover != true
       }
     })
   }
@@ -575,7 +595,7 @@ final class PIPStackContentView: NSView {
 
   private func isOverHoverButton(at pt: CGPoint) -> Bool {
     guard controlsVisible else { return false }
-    return hideButton.frame.contains(pt) || focusButton.frame.contains(pt) || zoomButton.frame.contains(pt)
+    return (!takeoverButton.isHidden && (takeoverButton.frame.contains(pt) || takeoverDoneButton.frame.contains(pt))) || hideButton.frame.contains(pt) || focusButton.frame.contains(pt) || zoomButton.frame.contains(pt)
   }
 
   /// Four invisible 14x14 pt corner resize rects on the lead card (exact sky.node constant!)
@@ -712,7 +732,7 @@ final class PIPStackController: NSObject {
     idleWorkItems[presentationId]?.cancel()
     guard Self.idleCompleteSeconds > 0 else { return }
     let item = DispatchWorkItem { [weak self] in
-      guard let self, let card = self.cardsById[presentationId], !card.completed else { return }
+      guard let self, let card = self.cardsById[presentationId], !card.completed, card.takeoverMessage == nil else { return }
       self.idleWorkItems[presentationId] = nil
       self.completePresentation(presentationId: presentationId)
     }
@@ -741,6 +761,28 @@ final class PIPStackController: NSObject {
   private(set) var hiddenByUser: Bool = false
   private(set) var alwaysHide: Bool = false
   private(set) var leadCardFrame: CGRect = .zero
+
+  var onTakeoverDone: ((String) -> Void)?
+  var leadNeedsTakeover: Bool { leadPresentationId.flatMap { cardsById[$0]?.takeoverMessage } != nil }
+
+  func requestTakeover(presentationId: String, message: String) {
+    guard let card = cardsById[presentationId] else { return }
+    idleWorkItems[presentationId]?.cancel()
+    card.expireWorkItem?.cancel(); card.completed = false; card.takeoverMessage = message
+    card.title = message
+    card.containerLayer.borderColor = NSColor.systemOrange.cgColor
+    card.containerLayer.borderWidth = 3
+    promoteToLead(presentationId); layoutStack()
+  }
+  func completeLeadTakeover() {
+    guard let id = leadPresentationId else { return }
+    completeTakeover(presentationId: id, notify: true)
+  }
+  func completeTakeover(presentationId id: String, notify: Bool = false) {
+    guard let card = cardsById[id] else { return }
+    card.takeoverMessage = nil; card.containerLayer.borderWidth = 1
+    if notify { onTakeoverDone?(id) }; layoutStack()
+  }
 
   var onFocusPresentation: ((String) -> Void)?
   var onCancelByEsc: (() -> Void)?
@@ -914,6 +956,7 @@ final class PIPStackController: NSObject {
   }
 
   func completePresentation(presentationId: String) {
+    guard cardsById[presentationId]?.takeoverMessage == nil else { return }
     idleWorkItems.removeValue(forKey: presentationId)?.cancel()
     guard let card = cardsById[presentationId] else { return }
     stopAppStream(presentationId: presentationId)
@@ -1042,7 +1085,7 @@ final class PIPStackController: NSObject {
     captureByPresentationId[presentationId] = cap
     cap.startStreaming(pid: pid, windowId: windowId) { [weak self] cgImage, _ in
       DispatchQueue.main.async {
-        guard let self = self, let card = self.cardsById[presentationId], !card.completed else { return }
+        guard let self = self, let card = self.cardsById[presentationId], !card.completed, card.takeoverMessage == nil else { return }
         card.updateImage(cgImage)
       }
     }

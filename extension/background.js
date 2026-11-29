@@ -1,3 +1,4 @@
+import { TabLeases } from './tab-leases.js';
 import { skillRpc } from './skill-runtime.js';
 import { matchesSkillSite } from './skill-sites.js';
 import { createUserScripts } from "./user-scripts.js";
@@ -35,9 +36,17 @@ const attachedTabs = new Set(); // tabIds with chrome.debugger attached
 const managedGroupIds = new Set(); // Chrome group IDs created by 1Act
 const sessionGroupTitles = new Map(); // sessionId -> title
 const agentTabsBySession = new Map(); // sessionId -> Set<tabId>
-const tabLeases = new Map(); // tabId -> { sessionId, origin: "agent"|"user", marked?: "deliverable"|"handoff" }
+const leases = new TabLeases(chrome);
+const tabLeases = leases.map; // tabId -> { sessionId, origin: "agent"|"user", marked?: "deliverable"|"handoff" }
 const mutedByUs = new Set(); // tabIds muted by this extension
 const unseenFinalizedBadges = new Map(); // tabId -> "deliverable"|"handoff"
+void leases.ready.then(async()=>{
+  for(const [tabId,l] of tabLeases)if(l.origin==='agent'){
+    if(!agentTabsBySession.has(l.sessionId))agentTabsBySession.set(l.sessionId,new Set());
+    agentTabsBySession.get(l.sessionId).add(tabId);
+    const tab=await chrome.tabs.get(tabId).catch(()=>null);if(tab?.groupId>=0)managedGroupIds.add(tab.groupId);
+  }
+});
 const cursorWaiters = new Map(); // moveSequence -> { resolve, timer }
 
 // User-script requests use correlated events; only the daemon broker supplies replies.
@@ -298,6 +307,12 @@ async function findTargetWindowId() {
 }
 
 async function handleRpc(method, params = {}) {
+  await leases.ready;
+  const sessionId = params.sessionId || "default";
+  await leases.touch(sessionId, params.turnIdleMinutes);
+  if (params.providerTabId != null && !["claimTab", "getTabMeta"].includes(method)) {
+    leases.assert(Number(params.providerTabId), sessionId);
+  }
   if (['skillOpenTab','skillCloseTab','skillTab','skillSave'].includes(method)) return skillRpc(method,params,{cdp:cdpSend});
   if(method==='skillButtonSpecs'){await chrome.storage.local.set({skillButtonSpecs:params.specs});return {};}
   if(method==='skillButtonResult'){const p=skillButtonPending.get(params.id);if(p){clearTimeout(p.timer);skillButtonPending.delete(params.id);p.reply(params.error?{ok:false,error:params.error}:{ok:true,result:params.result});}return {};}
@@ -322,6 +337,7 @@ async function handleRpc(method, params = {}) {
       else pending.resolve(params.result);
       return { ok: true };
     }
+    case "touchSession": return {ok:true};
     case "ping":
       return { ok: true, extensionId: chrome.runtime.id, version: chrome.runtime.getManifest().version };
 
@@ -338,6 +354,7 @@ async function handleRpc(method, params = {}) {
           active: t.active,
           groupId: t.groupId,
           sessionControlled: Boolean(lease),
+          sessionId: lease?.sessionId || null,
           origin: lease?.origin || "user",
           marked: lease?.marked || null,
         };
@@ -359,11 +376,11 @@ async function handleRpc(method, params = {}) {
 
       if (!agentTabsBySession.has(sessionId)) agentTabsBySession.set(sessionId, new Set());
       agentTabsBySession.get(sessionId).add(tab.id);
-      tabLeases.set(tab.id, { sessionId, origin: "agent" });
+      await leases.create(tab.id, sessionId);
 
       await ensureAgentTabGroup(sessionId, tab.id).catch(() => {});
       await muteIfBackground(tab.id);
-      await ensureDebugger(tab.id);
+      // Debugger attachment is lazy: ownership must work on restricted pages.
       await sendFaviconBadge(tab.id, "active");
 
       return {
@@ -379,19 +396,10 @@ async function handleRpc(method, params = {}) {
       const tabId = Number(params.providerTabId);
       const sessionId = params.sessionId || "default";
       const tab = await chrome.tabs.get(tabId);
-      if ((tab.url || "").startsWith("chrome://") || (tab.url || "").startsWith("chrome-extension://")) {
-        throw new Error("Cannot control internal chrome:// pages.");
-      }
-      // Claim existing user tab WITHOUT moving it into an agent tab group
-      tabLeases.set(tabId, { sessionId, origin: "user" });
-      await ensureDebugger(tabId);
-      await sendFaviconBadge(tabId, "active");
+      const lease = await leases.claim(tabId, sessionId);
       return {
-        id: `chrome-tab-${tab.id}`,
-        providerTabId: tab.id,
-        windowId: tab.windowId,
-        title: tab.title || "",
-        url: tab.url || "",
+        id: `chrome-tab-${tab.id}`, providerTabId: tab.id, windowId: tab.windowId,
+        title: tab.title || "", url: tab.url || "", origin: lease.origin, marked: lease.marked || null,
       };
     }
 
@@ -411,59 +419,32 @@ async function handleRpc(method, params = {}) {
     case "markTab": {
       const tabId = Number(params.providerTabId);
       const kind = params.kind; // "deliverable" | "handoff"
-      const lease = tabLeases.get(tabId);
-      if (lease) lease.marked = kind;
+      await leases.mark(tabId, sessionId, kind);
       return { ok: true };
     }
-
     case "closeTab": {
       const tabId = Number(params.providerTabId);
-      tabLeases.delete(tabId);
-      if (attachedTabs.has(tabId)) {
-        attachedTabs.delete(tabId);
-        await chrome.debugger.detach({ tabId }).catch(() => {});
-      }
-      await chrome.tabs.remove(tabId).catch(() => {});
-      return { ok: true };
+      await restoreMute(tabId);
+      if (attachedTabs.delete(tabId)) await chrome.debugger.detach({tabId}).catch(()=>{});
+      return leases.close(tabId, sessionId);
     }
-
     case "turnEnded": {
-      const sessionId = params.sessionId || "default";
-      const closedTabIds = [];
-      for (const [tabId, lease] of Array.from(tabLeases.entries())) {
-        if (lease.sessionId !== sessionId) continue;
-        await hideCursorOnTab(tabId);
-        await restoreMute(tabId);
-
-        if (lease.origin === "agent" && !lease.marked) {
-          // Close unmarked temporary agent tabs at turn end
-          if (attachedTabs.has(tabId)) {
-            attachedTabs.delete(tabId);
-            await chrome.debugger.detach({ tabId }).catch(() => {});
-          }
-          await chrome.tabs.remove(tabId).catch(() => {});
-          tabLeases.delete(tabId);
-          agentTabsBySession.get(sessionId)?.delete(tabId);
-          closedTabIds.push(tabId);
-        } else {
-          // Keep deliverable/handoff or claimed user tabs open; detach debugger & show badge if unseen
-          if (attachedTabs.has(tabId)) {
-            attachedTabs.delete(tabId);
-            await chrome.debugger.detach({ tabId }).catch(() => {});
-          }
-          const observed = await isTabObserved(tabId);
-          if (lease.marked && !observed) {
-            unseenFinalizedBadges.set(tabId, lease.marked);
-            await sendFaviconBadge(tabId, lease.marked);
-          } else {
-            await sendFaviconBadge(tabId, "clear");
-          }
-          if (lease.origin === "user") {
-            tabLeases.delete(tabId);
-          }
-        }
+      for (const [tabId,l] of tabLeases) if(l.sessionId===sessionId) {
+        await hideCursorOnTab(tabId); await restoreMute(tabId);
+        if(attachedTabs.delete(tabId))await chrome.debugger.detach({tabId}).catch(()=>{});
       }
-      return { ok: true, closedTabIds };
+      const result=await leases.end(sessionId);
+      for(const id of [...result.closedTabIds,...result.releasedTabIds])agentTabsBySession.get(sessionId)?.delete(id);
+      return result;
+    }
+    case "requestUserTakeover": {
+      const tabId=Number(params.providerTabId), l=leases.assert(tabId,sessionId);
+      l.takeover={status:"pending",url:(await chrome.tabs.get(tabId)).url,reason:params.reason,message:params.message};
+      await leases.mark(tabId,sessionId,"handoff");return l.takeover;
+    }
+    case "takeoverStatus": return leases.assert(Number(params.providerTabId),sessionId).takeover || {status:"cancelled"};
+    case "completeTakeover": {
+      const l=leases.assert(Number(params.providerTabId),sessionId);if(l.takeover)l.takeover.status="done";await leases.save();return {ok:true};
     }
 
     case "mediaResolve":
@@ -512,7 +493,7 @@ async function handleRpc(method, params = {}) {
 
     case "navigate": {
       const tabId = Number(params.providerTabId);
-      await cdpSend(tabId, "Page.navigate", { url: String(params.url) });
+      await chrome.tabs.update(tabId, { url: String(params.url) });
       // Wait briefly for navigation commit
       await new Promise((r) => setTimeout(r, 450));
       await sendFaviconBadge(tabId, "active");
@@ -575,6 +556,11 @@ chrome.tabs.onActivated.addListener(async ({ tabId }) => {
 });
 
 chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
+  const takeover=tabLeases.get(tabId)?.takeover;
+  const remainsLogin = changeInfo.url && /(?:login|signin|sign-in|auth|captcha|challenge)/i.test(new URL(changeInfo.url).pathname);
+  if(changeInfo.url && !remainsLogin && takeover?.status==='pending' && changeInfo.url!==takeover.url) {
+    takeover.status='done';void leases.save();sendWsEvent('user_takeover_done',{tabId,url:changeInfo.url});
+  }
   if (changeInfo.status === "complete" && tabLeases.has(tabId)) {
     sendFaviconBadge(tabId, "active");
   }
@@ -583,6 +569,7 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
 chrome.tabs.onRemoved.addListener((tabId) => {
   attachedTabs.delete(tabId);
   tabLeases.delete(tabId);
+  void leases.save();
   mutedByUs.delete(tabId);
   unseenFinalizedBadges.delete(tabId);
   for (const set of agentTabsBySession.values()) set.delete(tabId);
@@ -711,7 +698,14 @@ function scheduleReconnect() {
 }
 
 chrome.alarms.create("oneact-keepalive", { periodInMinutes: 0.4 });
+chrome.alarms.create("oneact-turn-idle",{periodInMinutes:0.5});
 chrome.alarms.onAlarm.addListener((alarm) => {
+  if(alarm.name==="oneact-turn-idle") {
+    void leases.ready.then(async()=>{
+      const sessions=new Set([...tabLeases.values()].filter(l=>Date.now()-l.lastUsed>=l.idleMs).map(l=>l.sessionId));
+      for(const sessionId of sessions)await handleRpc('turnEnded',{sessionId});
+    }).catch(console.error);return;
+  }
   if (alarm.name === "oneact-keepalive") { connectBridge(); void userScripts.reconcile().catch(() => userScripts.watchAvailability()); }
 });
 

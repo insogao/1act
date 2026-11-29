@@ -1,3 +1,4 @@
+import { pageExpression } from './page-expressions.mjs';
 import fs from "node:fs";
 import { createSkillRegistry } from "./skill-registry.mjs";
 import path from "node:path";
@@ -152,7 +153,8 @@ export function createCuaApi({
         return managedTab.page;
       },
       /** Evaluates a JS expression in the page (awaits promises) and returns its JSON value. */
-      async evaluate(expression) {
+      async evaluate(expression, ...args) {
+        expression = pageExpression(expression, args);
         if (typeof managedTab.cdp === "function") {
           const res = await managedTab.cdp("Runtime.evaluate", {
             expression: String(expression),
@@ -243,14 +245,20 @@ export function createCuaApi({
       async markHandoff() {
         await managedTab.markHandoff?.();
       },
+      async requestUserTakeover(reason, message) { return managedTab.requestUserTakeover(reason, message); },
+      async waitForUserTakeover(options) { return managedTab.waitForUserTakeover(options); },
       async close() {
         diffTracker.reset(diffKey);
-        await managedTab.close();
+        return managedTab.close();
       },
     };
   };
 
   const cua = {
+    user: {
+      async openTabs() { return (await browserRuntime.listTabs("chrome")).filter(t => !t.sessionControlled); },
+      async claimTab(tab) { return bindBrowserTab(await browserRuntime.claimChromeTab(Number(tab?.providerTabId || String(tab?.id || tab).replace("chrome-tab-", "")))); },
+    },
     hud: {
       async attach({ appId, windowId }) {
         if (typeof appId !== "string" || !appId || !Number.isInteger(windowId) || windowId <= 0 || windowId > 0xffffffff) {
@@ -268,7 +276,7 @@ export function createCuaApi({
         await macClient.pipResize(maxDisplaySize);
       },
     },
-    async turnEnded({ status = "completed", closeUnmarkedTabs = false } = {}) {
+    async turnEnded({ status = "completed", closeUnmarkedTabs = true } = {}) {
       await browserRuntime.handleTurnEnded({ closeUnmarked: closeUnmarkedTabs, status });
       await macClient.turnEnded({ status });
     },
@@ -372,7 +380,7 @@ export function createCuaApi({
     cua.createBrowserTab = async (browserId, url, options = {}) => {
       const managed = await browserRuntime.createTab(browserId, url, options);
       const tab = bindBrowserTab(managed);
-      const fullText = await managed.captureAXTree();
+      const fullText = await managed.captureAXTree().catch(error => `Tab: ${managed.id} | Page inspection unavailable: ${error.message}. Ownership and close remain available.`);
       const formatted = diffTracker.format(`tab:${managed.id}`, fullText, {
         disableDiffing: true,
       });
@@ -416,7 +424,7 @@ export function createCuaApi({
     cua.getTab = async (reference, options = {}) => {
       const managed = await browserRuntime.getTab(reference, options);
       const tab = bindBrowserTab(managed);
-      const fullText = await managed.captureAXTree();
+      const fullText = await managed.captureAXTree().catch(error => `Tab: ${managed.id} | Page inspection unavailable: ${error.message}. Ownership and close remain available.`);
       const formatted = diffTracker.format(`tab:${managed.id}`, fullText, {
         disableDiffing: true,
       });

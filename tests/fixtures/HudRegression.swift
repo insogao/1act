@@ -26,6 +26,17 @@ struct HudRegression {
       fputs("FAIL: PiP has no enlarge button\n", stderr)
       exit(1)
     }
+    var takeoverDone = false
+    hud.onTakeoverDone = { _ in takeoverDone = true }
+    hud.requestTakeover(presentationId: "test", message: "需要你登录")
+    precondition(hud.leadNeedsTakeover, "Takeover must show needs-you state")
+    hud.completePresentation(presentationId: "test")
+    precondition(hud.leadNeedsTakeover, "Turn completion must preserve pending takeover")
+    guard let handle = buttons.first(where: { $0.title == "去处理" }),
+          let done = buttons.first(where: { $0.title == "完成" }) else { fatalError("Missing takeover controls") }
+    precondition(!handle.isHidden && !done.isHidden, "Takeover actions must be prominent without hover")
+    done.performClick(nil)
+    precondition(takeoverDone && !hud.leadNeedsTakeover, "Done must emit the completion action")
     let width = window.frame.width
     zoom.performClick(nil)
     precondition(window.frame.width > width, "Zoom must enlarge the preview")

@@ -1,3 +1,5 @@
+import { browserSession } from './chrome-extension-bridge.mjs';
+import { scrollExpression } from './page-expressions.mjs';
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -317,6 +319,7 @@ class PlaywrightManagedTab {
     this.hudClient = hudClient || null;
     this.runtime = runtime || null;
     this.origin = origin;
+    this.sessionId = browserSession.getStore() || "default";
     this.marked = null; // null | "deliverable" | "handoff"
     this.cdp = null;
     this.elementMap = new Map();
@@ -720,7 +723,7 @@ class PlaywrightManagedTab {
  * Colored Tab Groups, dynamic SVG favicon pointer/dots,
  * background auto-mute, non-activating CDP input, and 240Hz in-page simulated cursor!
  */
-class ChromeExtensionTab {
+export class ChromeExtensionTab {
   constructor({ id, providerTabId, browserId = "chrome", bridge, hudClient }) {
     this.id = id;
     this.providerTabId = providerTabId;
@@ -730,6 +733,7 @@ class ChromeExtensionTab {
     this.elementMap = new Map();
     this.marked = null;
     this.origin = "agent";
+    this.sessionId = browserSession.getStore() || "default";
   }
 
   get presentationId() {
@@ -743,7 +747,7 @@ class ChromeExtensionTab {
   async cdp(cdpMethod, cdpParams = {}) {
     this._checkCancelled();
     return this.bridge.call("cdp", {
-      providerTabId: this.providerTabId,
+      sessionId: this.sessionId, providerTabId: this.providerTabId,
       cdpMethod,
       cdpParams,
     });
@@ -753,8 +757,8 @@ class ChromeExtensionTab {
     if (!this.hudClient?.hudEnabled) return;
     try {
       const [shot, meta] = await Promise.all([
-        this.bridge.call("captureScreenshot", { providerTabId: this.providerTabId, format: "jpeg", quality: 76 }),
-        this.bridge.call("getTabMeta", { providerTabId: this.providerTabId }),
+        this.bridge.call("captureScreenshot", { sessionId: this.sessionId, providerTabId: this.providerTabId, format: "jpeg", quality: 76 }),
+        this.bridge.call("getTabMeta", { sessionId: this.sessionId, providerTabId: this.providerTabId }),
       ]);
       await this.hudClient.pipUpsert({
         presentationId: this.presentationId,
@@ -770,7 +774,7 @@ class ChromeExtensionTab {
   async captureAXTree() {
     const [{ nodes }, meta] = await Promise.all([
       this.cdp("Accessibility.getFullAXTree"),
-      this.bridge.call("getTabMeta", { providerTabId: this.providerTabId }),
+      this.bridge.call("getTabMeta", { sessionId: this.sessionId, providerTabId: this.providerTabId }),
     ]);
     const text = serializeAXTree({
       tabId: this.id,
@@ -811,7 +815,7 @@ class ChromeExtensionTab {
   }
 
   async _tabMeta() {
-    return this.bridge.call("getTabMeta", { providerTabId: this.providerTabId }).catch(() => null);
+    return this.bridge.call("getTabMeta", { sessionId: this.sessionId, providerTabId: this.providerTabId }).catch(() => null);
   }
 
   /**
@@ -849,7 +853,7 @@ class ChromeExtensionTab {
     const beforeNav = await this._tabMeta();
 
     // Animate 240Hz cursor in Chrome if user is observing this tab (zero-wait if background!)
-    await this.bridge.call("moveCursor", { providerTabId: this.providerTabId, x, y, pulseClick: true }).catch(() => {});
+    await this.bridge.call("moveCursor", { sessionId: this.sessionId, providerTabId: this.providerTabId, x, y, pulseClick: true }).catch(() => {});
 
     const button = normalizeMouseButton(options.mouseButton);
     const clickCount = options.clickCount ?? 1;
@@ -866,10 +870,10 @@ class ChromeExtensionTab {
     this._checkCancelled();
     const [fx, fy] = [Number(from[0]), Number(from[1])];
     const [tx, ty] = [Number(to[0]), Number(to[1])];
-    await this.bridge.call("moveCursor", { providerTabId: this.providerTabId, x: fx, y: fy }).catch(() => {});
+    await this.bridge.call("moveCursor", { sessionId: this.sessionId, providerTabId: this.providerTabId, x: fx, y: fy }).catch(() => {});
     await this.cdp("Input.dispatchMouseEvent", { type: "mouseMoved", x: fx, y: fy });
     await this.cdp("Input.dispatchMouseEvent", { type: "mousePressed", x: fx, y: fy, button: "left", clickCount: 1 });
-    await this.bridge.call("moveCursor", { providerTabId: this.providerTabId, x: tx, y: ty }).catch(() => {});
+    await this.bridge.call("moveCursor", { sessionId: this.sessionId, providerTabId: this.providerTabId, x: tx, y: ty }).catch(() => {});
     await this.cdp("Input.dispatchMouseEvent", { type: "mouseMoved", x: tx, y: ty, buttons: 1 });
     await this.cdp("Input.dispatchMouseEvent", { type: "mouseReleased", x: tx, y: ty, button: "left", clickCount: 1 });
     await new Promise((r) => setTimeout(r, 180));
@@ -890,7 +894,9 @@ class ChromeExtensionTab {
       case "left": case "l": dx = -amt; break;
       default: throw new Error(`Invalid direction: ${direction}`);
     }
-    await this.cdp("Input.dispatchMouseEvent", { type: "mouseWheel", x, y, deltaX: dx, deltaY: dy });
+    let scrolled=false;
+    try {const result=await this.cdp("Runtime.evaluate",{expression:scrollExpression(x,y,dx,dy),returnByValue:true});scrolled=result.result?.value===true;}catch{}
+    if(!scrolled) await this.cdp("Input.dispatchMouseEvent", { type: "mouseWheel", x, y, deltaX: dx, deltaY: dy });
     await new Promise((r) => setTimeout(r, 160));
     await this.updatePipThumbnail();
   }
@@ -972,12 +978,12 @@ class ChromeExtensionTab {
   }
 
   async screenshot() {
-    const res = await this.bridge.call("captureScreenshot", { providerTabId: this.providerTabId, format: "png" });
+    const res = await this.bridge.call("captureScreenshot", { sessionId: this.sessionId, providerTabId: this.providerTabId, format: "png" });
     return new Uint8Array(Buffer.from(res.data, "base64"));
   }
 
   async goto(url) {
-    await this.bridge.call("navigate", { providerTabId: this.providerTabId, url });
+    await this.bridge.call("navigate", { sessionId: this.sessionId, providerTabId: this.providerTabId, url });
     await this.updatePipThumbnail();
   }
 
@@ -1004,26 +1010,49 @@ class ChromeExtensionTab {
   }
 
   async focus() {
-    await this.bridge.call("focusTab", { providerTabId: this.providerTabId });
+    await this.bridge.call("focusTab", { sessionId: this.sessionId, providerTabId: this.providerTabId });
   }
 
   async markDeliverable() {
     this.marked = "deliverable";
-    await this.bridge.call("markTab", { providerTabId: this.providerTabId, kind: "deliverable" });
+    await this.bridge.call("markTab", { sessionId: this.sessionId, providerTabId: this.providerTabId, kind: "deliverable" });
   }
 
   async markHandoff() {
     this.marked = "handoff";
-    await this.bridge.call("markTab", { providerTabId: this.providerTabId, kind: "handoff" });
+    await this.bridge.call("markTab", { sessionId: this.sessionId, providerTabId: this.providerTabId, kind: "handoff" });
   }
 
   async close() {
     await this.hudClient?.pipRemove?.(this.presentationId).catch(() => {});
-    await this.bridge.call("closeTab", { providerTabId: this.providerTabId });
+    return this.bridge.call("closeTab", { sessionId: this.sessionId, providerTabId: this.providerTabId });
+  }
+
+  async requestUserTakeover(reason="other", message) {
+    if(!["authentication","captcha","user_requested","other"].includes(reason))throw new Error("Invalid takeover reason");
+    message ||= reason==='authentication'?'需要你登录':reason==='captcha'?'需要你完成验证码':'需要你处理';
+    await this.bridge.call('requestUserTakeover',{sessionId:this.sessionId,providerTabId:this.providerTabId,reason,message});
+    this.marked='handoff';await this.updatePipThumbnail();
+    await this.hudClient?.pipUpsert?.({presentationId:this.presentationId,mode:"chrome",title:message});
+    await this.hudClient?.request?.('pip_takeover',{presentationId:this.presentationId,message});
+    if(process.env.ONEACT_TAKEOVER_AUTO_FOCUS==='1')await this.focus();
+    return {status:'pending',message};
+  }
+  async waitForUserTakeover({timeoutMs=120000}={}) {
+    const end=Date.now()+Math.max(0,Number(timeoutMs));
+    do {
+      let state;
+      try {state=await this.bridge.call('takeoverStatus',{sessionId:this.sessionId,providerTabId:this.providerTabId});}
+      catch(error) {if(/claim|No tab|Invalid tab/i.test(error.message))return {status:'cancelled',url:(await this._tabMeta())?.url || ''};throw error;}
+      const meta=await this._tabMeta();
+      if(state.status!=='pending')return {status:state.status,url:meta?.url || ''};
+      if(Date.now()>=end)return {status:'timeout',url:meta?.url || ''};
+      await new Promise(r=>setTimeout(r,500));
+    }while(true);
   }
 
   async info() {
-    const meta = await this.bridge.call("getTabMeta", { providerTabId: this.providerTabId });
+    const meta = await this.bridge.call("getTabMeta", { sessionId: this.sessionId, providerTabId: this.providerTabId });
     return { ...meta, browserId: "chrome", marked: this.marked };
   }
 }
@@ -1040,6 +1069,16 @@ export class BrowserRuntime {
     this.extensionBridge.start();
 
     this.extensionBridge.onEvent((event, data) => {
+      if(event === "user_takeover_done") {
+        const tab=this.tabs.get(`chrome-tab-${data.tabId}`);
+        if(tab)void this.hudClient?.request?.('pip_takeover_complete',{presentationId:tab.presentationId}).catch(()=>{});
+      }
+      if(event === "hello") void this.extensionBridge.call('listTabs').then(infos=>{
+        for(const info of infos)if(info.sessionControlled && !this.tabs.has(info.id)){
+          const tab=new ChromeExtensionTab({id:info.id,providerTabId:info.providerTabId,bridge:this.extensionBridge,hudClient:this.hudClient});
+          tab.origin=info.origin;tab.sessionId=info.sessionId;tab.marked=info.marked;this.tabs.set(tab.id,tab);
+        }
+      }).catch(()=>{});
       if (event === "tabDetached" && data.reason === "canceled_by_user") {
         // Debugger detach banner Cancel interrupts current turn cleanly
         if (this.hudClient) this.hudClient.cancelled = true;
@@ -1048,12 +1087,13 @@ export class BrowserRuntime {
 
     // Wire PiP card click / Focus button -> focus the real tab WITHOUT stopping AI
     // For headless IAB tabs with no visible OS window, toggle PiP size (200pt <-> 400pt) for immediate feedback.
-    this.hudClient?.onPipFocus?.(async ({ presentationId }) => {
+    this.hudClient?.onPipFocus?.(async ({ presentationId, takeoverDone }) => {
       if (!presentationId?.startsWith("browser:")) return;
       const tabId = presentationId.slice("browser:".length);
       const tab = this.tabs.get(tabId);
       if (!tab) return;
       if (tab instanceof ChromeExtensionTab) {
+        if(takeoverDone) {await tab.bridge.call("completeTakeover",{sessionId:tab.sessionId,providerTabId:tab.providerTabId});return;}
         await tab.focus().catch(() => {});
       } else if (tab instanceof PlaywrightManagedTab) {
         const isVisible = Boolean(this.browsers.get(tab.browserId)?.visible);
@@ -1096,10 +1136,12 @@ export class BrowserRuntime {
     }
   }
 
-  async checkAvailability() {
+  async checkAvailability({probeMs=0} = {}) {
     const execPath = findChromiumExecutable();
     const profileCheck = inspectChromeExtensionProfiles(this.extensionBridge.extensionDir);
+    if(probeMs && !this.extensionBridge.isConnected && profileCheck.enabled) await this.extensionBridge.waitForConnection(probeMs).catch(()=>{});
     return {
+      chromeExtensionReconnecting: !this.extensionBridge.isConnected && profileCheck.enabled,
       executablePath: execPath || null,
       chromeExtensionConnected: this.extensionBridge.isConnected,
       chromeExtensionInfo: this.extensionBridge.extensionInfo,
@@ -1147,7 +1189,7 @@ export class BrowserRuntime {
     const id = this.normalizeBrowserId(browserId);
     if (id === "chrome") {
       await this.assertChromeExtensionConnected();
-      await this.extensionBridge.call("nameSession", { sessionId: "default", name });
+      await this.extensionBridge.call("nameSession", { sessionId: browserSession.getStore() || "default", name });
     }
   }
 
@@ -1199,7 +1241,7 @@ export class BrowserRuntime {
     if (id === "chrome") {
       await this.assertChromeExtensionConnected();
       const created = await this.extensionBridge.call("createTab", {
-        sessionId: "default",
+        sessionId: browserSession.getStore() || "default",
         sessionName: options.sessionName,
         url: url || "about:blank",
       });
@@ -1238,7 +1280,7 @@ export class BrowserRuntime {
   async claimChromeTab(providerTabId) {
     await this.assertChromeExtensionConnected();
     const claimed = await this.extensionBridge.call("claimTab", {
-      sessionId: "default",
+      sessionId: browserSession.getStore() || "default",
       providerTabId: Number(providerTabId),
     });
     const tab = new ChromeExtensionTab({
@@ -1248,7 +1290,8 @@ export class BrowserRuntime {
       bridge: this.extensionBridge,
       hudClient: this.hudClient,
     });
-    tab.origin = "user";
+    tab.origin = claimed.origin || "user";
+    tab.marked = claimed.marked || null;
     this.tabs.set(tab.id, tab);
     return tab;
   }
@@ -1286,7 +1329,11 @@ export class BrowserRuntime {
 
     if (typeof reference === "string") {
       const existing = this.tabs.get(reference);
-      if (existing && (!normBrowser || existing.browserId === normBrowser)) return existing;
+      if (existing && (!normBrowser || existing.browserId === normBrowser)) {
+        if(existing instanceof ChromeExtensionTab) return this.claimChromeTab(existing.providerTabId);
+        if(existing.sessionId && existing.sessionId!==(browserSession.getStore() || "default"))throw new Error("Tab belongs to another session");
+        return existing;
+      }
 
       // Support claiming an existing Chrome tab by numeric providerTabId or "chrome-tab-<id>"
       const chromeMatch = reference.match(/^(?:chrome-tab-)?(\d+)$/);
@@ -1302,10 +1349,11 @@ export class BrowserRuntime {
       const matches = [];
       for (const tab of this.tabs.values()) {
         if (normBrowser && tab.browserId !== normBrowser) continue;
+        if(tab.sessionId && tab.sessionId!==(browserSession.getStore() || "default"))continue;
         const info = await tab.info().catch(() => null);
         if (info?.url === targetUrl) matches.push(tab);
       }
-      if (matches.length === 1) return matches[0];
+      if (matches.length === 1) return matches[0] instanceof ChromeExtensionTab ? this.claimChromeTab(matches[0].providerTabId) : matches[0];
       if (matches.length > 1) throw new Error(`Ambiguous URL "${targetUrl}": matched ${matches.length} tabs.`);
 
       // Also check unclaimed real Chrome tabs (wait for an installed extension to reconnect)
@@ -1331,17 +1379,25 @@ export class BrowserRuntime {
    * - Removes Browser Use PiP cards immediately
    * - Optionally closes unmarked temporary tabs when closeUnmarked=true
    */
-  async handleTurnEnded({ closeUnmarked = false, status = "completed" } = {}) {
+  async handleTurnEnded({ closeUnmarked = true, status = "completed" } = {}) {
     for (const [tid, tab] of Array.from(this.tabs.entries())) {
+      if (tab.sessionId && tab.sessionId !== (browserSession.getStore() || "default")) continue;
+      if (tab.marked === "handoff") continue;
       if (status === "completed") await this.hudClient?.pipComplete?.(tab.presentationId).catch(() => {});
       else await this.hudClient?.pipRemove?.(tab.presentationId).catch(() => {});
       if (closeUnmarked && tab instanceof PlaywrightManagedTab && tab.origin === "agent" && !tab.marked) {
         await tab.close().catch(() => {});
         this.tabs.delete(tid);
       }
+      if(tab instanceof PlaywrightManagedTab && closeUnmarked){
+        if(tab.marked==="deliverable")tab.origin="user";
+        tab.marked=null;
+      }
     }
     if (closeUnmarked && this.extensionBridge.isConnected) {
-      await this.extensionBridge.call("turnEnded", { sessionId: "default" }).catch(() => {});
+      const result = await this.extensionBridge.call("turnEnded");
+      for(const id of [...result.closedTabIds || [], ...result.releasedTabIds || []])this.tabs.delete(`chrome-tab-${id}`);
+      for(const tab of this.tabs.values())if(tab.sessionId===(browserSession.getStore() || "default"))tab.marked=null;
     }
   }
 

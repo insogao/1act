@@ -1,3 +1,4 @@
+import UserNotifications
 import Cocoa
 import Darwin
 import Foundation
@@ -74,7 +75,7 @@ struct LaunchConfig {
 }
 
 @MainActor
-final class OneActAppDelegate: NSObject, NSApplicationDelegate {
+final class OneActAppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelegate {
   let config: LaunchConfig
   let writer = StdoutWriter()
   let pipStack = PIPStackController()
@@ -241,6 +242,13 @@ final class OneActAppDelegate: NSObject, NSApplicationDelegate {
     NSApp.terminate(nil)
   }
 
+  nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse, withCompletionHandler completionHandler: @escaping () -> Void) {
+    if let id = response.notification.request.content.userInfo["presentationId"] as? String {
+      DispatchQueue.main.async { self.pipStack.handleCardFocus(presentationId: id) }
+    }
+    completionHandler()
+  }
+
   func applicationDidFinishLaunching(_ notification: Notification) {
     engine.pipStack = pipStack
     engine.cursorWindow = cursorWindow
@@ -263,6 +271,10 @@ final class OneActAppDelegate: NSObject, NSApplicationDelegate {
       self?.broadcastEvent(name, data: data)
     }
 
+    UNUserNotificationCenter.current().delegate = self
+    pipStack.onTakeoverDone = { [weak self] id in
+      self?.broadcastEvent("pip_focus", data: ["presentationId": id, "takeoverDone": true])
+    }
     pipStack.onFocusPresentation = { [weak self] presentationId in
       guard let self = self else { return }
       if presentationId.hasPrefix("app:") {
@@ -459,6 +471,21 @@ final class OneActAppDelegate: NSObject, NSApplicationDelegate {
             base64: p.str("base64"),
             pid: p.int("pid").map { pid_t($0) }
           )
+        case "pip_takeover_complete":
+          pipStack.completeTakeover(presentationId: p.str("presentationId") ?? "default")
+        case "pip_takeover":
+          let presentationId = p.str("presentationId") ?? "default"
+          let message = p.str("message") ?? "需要你处理"
+          pipStack.requestTakeover(presentationId: presentationId, message: message)
+          let center = UNUserNotificationCenter.current()
+          center.getNotificationSettings { settings in
+            // Never present a system permission prompt during an agent task.
+            guard settings.authorizationStatus == .authorized || settings.authorizationStatus == .provisional else { return }
+            let content = UNMutableNotificationContent()
+            content.title = "1Act · 需要你"; content.body = message
+            content.userInfo = ["presentationId": presentationId]
+            center.add(UNNotificationRequest(identifier: presentationId, content: content, trigger: nil))
+          }
         case "pip_cursor":
           pipStack.updateCursor(
             presentationId: p.str("presentationId") ?? "default",

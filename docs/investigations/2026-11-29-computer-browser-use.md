@@ -480,3 +480,12 @@ initial test failures and distinguish deterministic verification from live media
 validation. Existing X/TikTok live-download and final-file-decoding open items
 remain open; this worktree did not reload the shared extension or restart the
 production daemon. User adapters and network sniffing are deferred.
+
+## Tab lifecycle / takeover follow-up (isolated implementation)
+
+[Implementation evidence and open-issue ledger](2026-11-29-tab-lifecycle.md) records
+persistent per-session tab ownership, user-tab release rules, default/idle cleanup,
+manual takeover preview/notification plumbing, function evaluate and background
+page-side scrolling. Deterministic and standalone UI checks pass; real Chrome,
+notification delivery and lazy-loading acceptance remain open. No live extension or
+production service was restarted by this implementation work.

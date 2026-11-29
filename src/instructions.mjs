@@ -77,7 +77,14 @@ tab.back(): Promise<void>;
 tab.forward(): Promise<void>;
 tab.reload(): Promise<void>;
 tab.close(): Promise<void>;
-tab.evaluate(expression: string): Promise<any>; // runs JS in the page (awaits promises), returns JSON value
+tab.evaluate(expression: string | Function, ...args): Promise<any>; // invokes functions with JSON arguments, awaits promises
+tab.requestUserTakeover(reason?: "authentication"|"captcha"|"user_requested"|"other", message?: string): Promise<any>;
+tab.waitForUserTakeover({timeoutMs?: number}): Promise<{status: "done"|"cancelled"|"timeout", url: string}>;
+cua.user.openTabs(): Promise<any[]>; // list unleased user tabs
+cua.user.claimTab(tab): Promise<Tab>; // explicit control, does not regroup; close releases user tabs
+// turnEnded closes unmarked agent tabs by default; marks are turn-scoped, latest wins.
+// Deliverable: keep and ungroup. Handoff: keep grouped. Idle turn end: 10 minutes (ONEACT_TURN_IDLE_MINUTES).
+// Takeover: request, tell user what to do, end turn or wait. No focus without user gesture (opt-in ONEACT_TAKEOVER_AUTO_FOCUS=1).
 // Escape hatch for advanced DOM locators: tab.playwright (Playwright Page)
 \`\`\`
 
@@ -105,3 +112,5 @@ await cua.rewriteDocumentation();
 nodeRepl.write(value);
 await nodeRepl.emitImage(bytesOrPath);
 \`\`\``;
+
+// Tab leases are enforced by the extension; see docs/tab-lifecycle.md.

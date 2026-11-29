@@ -1,3 +1,4 @@
+import { browserSession } from './chrome-extension-bridge.mjs';
 import { skillNativeOptions } from './skill-native.mjs';
 import { UserSkills } from './user-skills.mjs';
 import { connectSkillBridge } from './skill-bridge.mjs';
@@ -57,6 +58,15 @@ export async function startDaemon({ runtimeDir = getRuntimeDir() } = {}) {
     return s.repl;
   };
   const lock = new BusyLock();
+  const turnIdleMs = Math.max(1, Number(process.env.ONEACT_TURN_IDLE_MINUTES || 10)) * 60000;
+  const turnCalls = new Map();
+  const turnSweep = setInterval(async()=>{
+    if(lock.status().busy)return;
+    for(const [session,last] of turnCalls)if(Date.now()-last>=turnIdleMs){
+      const release=await lock.acquire({session,label:'idle turn cleanup'});
+      try{await browserSession.run(session,()=>browserRuntime.handleTurnEnded());turnCalls.delete(session);}catch{}finally{release();}
+    }
+  },30000);turnSweep.unref();
   const defaultQueueTimeoutMs = Number(process.env.ONEACT_QUEUE_TIMEOUT_MS || 180_000);
 
   const idleTimeoutMs = Number(process.env.ONEACT_IDLE_TIMEOUT_MS || 30 * 60 * 1000);
@@ -78,6 +88,7 @@ export async function startDaemon({ runtimeDir = getRuntimeDir() } = {}) {
     if (shuttingDown) return;
     shuttingDown = true;
     if (idleTimer) clearTimeout(idleTimer);
+    clearInterval(turnSweep);
     try {
       server?.close();
     } catch {
@@ -120,6 +131,7 @@ export async function startDaemon({ runtimeDir = getRuntimeDir() } = {}) {
         resetIdleTimer();
         const session = String(req.params?.session || "default");
         const label = String(req.params?.label || session);
+        turnCalls.set(session,Date.now());
         if (req.method === "status") {
           socket.write(JSON.stringify({ id: req.id, ok: true, ...lock.status(), sessions: [...sessions.keys()] }) + "\n");
           continue;
@@ -140,6 +152,7 @@ export async function startDaemon({ runtimeDir = getRuntimeDir() } = {}) {
                 socket.write(JSON.stringify({ id: req.id, event: "started", waitedMs: release.waitedMs }) + "\n");
               }
             }
+            if(browserRuntime.extensionBridge.isConnected)await browserRuntime.extensionBridge.call("touchSession",{sessionId:session});
             let result;
             switch (req.method) {
               case "ping":
@@ -155,15 +168,15 @@ export async function startDaemon({ runtimeDir = getRuntimeDir() } = {}) {
               case "js":
                 await macClient.clearCancelled();
                 if (Array.isArray(req.params?.callerPids)) await macClient.autoAttachHost(req.params.callerPids);
-                result = await replFor(session).evalJs(String(req.params?.code ?? ""), {
+                result = await browserSession.run(session, () => replFor(session).evalJs(String(req.params?.code ?? ""), {
                   timeoutMs: req.params?.timeoutMs ?? 120_000,
-                });
+                }));
                 break;
               case "js_reset":
                 result = replFor(session).reset();
                 break;
               case "turn_ended":
-                await browserRuntime.handleTurnEnded({ closeUnmarked: Boolean(req.params?.closeUnmarkedTabs), status: req.params?.status || "completed" });
+                await browserSession.run(session, () => browserRuntime.handleTurnEnded({ closeUnmarked: req.params?.closeUnmarkedTabs ?? true, status: req.params?.status || "completed" }));
                 await macClient.turnEnded({ status: req.params?.status || "completed" });
                 result = { ok: true };
                 break;
@@ -204,7 +217,7 @@ export async function startDaemon({ runtimeDir = getRuntimeDir() } = {}) {
                 } catch (err) {
                   macError = err.message;
                 }
-                const browserAvail = await browserRuntime.checkAvailability();
+                const browserAvail = await browserRuntime.checkAvailability({probeMs: 4000});
                 result = {
                   ok: true,
                   daemonPid: process.pid,

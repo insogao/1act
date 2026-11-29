@@ -1,3 +1,5 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
+export const browserSession = new AsyncLocalStorage();
 import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
@@ -354,6 +356,7 @@ export class ChromeExtensionBridge {
   }
 
   async call(method, params = {}, options = {}) {
+    params = {sessionId: browserSession.getStore() || "default", turnIdleMinutes: Number(process.env.ONEACT_TURN_IDLE_MINUTES || 10), ...params};
     if (!this.isConnected && this.reconnectGraceMs > 0) {
       let expected = false;
       try {

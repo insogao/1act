@@ -174,7 +174,7 @@ export async function runMcpServer() {
             }
 
             if (toolName === "turn_ended") {
-              await browserRuntime.handleTurnEnded({ closeUnmarked: Boolean(args.close_unmarked_tabs), status: args.status || "completed" });
+              await browserRuntime.handleTurnEnded({ closeUnmarked: args.close_unmarked_tabs ?? true, status: args.status || "completed" });
               await macClient.turnEnded({ status: args.status || "completed" });
               send({
                 jsonrpc: "2.0",

@@ -87,3 +87,6 @@ See [media pipeline and adapter guide](docs/media-skills.md) for policy, fallbac
 limits, file layout and phase 2 user-adapter plans.
 
 Dynamic user skills run in full-permission Node child processes with zero approval prompts, live editing and no per-skill extension rebuilds. See [dynamic skills](docs/dynamic-skills.md).
+
+标签页所有权、默认回合清理、可选 agent hooks 和登录/验证码接管见
+[tab lifecycle and takeover](docs/tab-lifecycle.md)。

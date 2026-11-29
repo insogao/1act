@@ -428,7 +428,7 @@ async function main() {
   }
 
   if (cmd === "turn-ended" || cmd === "turn_ended") {
-    const closeUnmarkedTabs = argv.includes("--close-unmarked");
+    const closeUnmarkedTabs = !argv.includes("--keep-unmarked");
     const status = argv.includes("--cancelled") ? "cancelled" : "completed";
     const res = await sendDaemonRpc(sockPath, "turn_ended", { status, closeUnmarkedTabs });
     console.log(jsonFlag ? JSON.stringify(res, null, 2) : `turn_ended (${status}) processed.`);
@@ -502,7 +502,7 @@ async function main() {
       `  Chrome Extension:   ${
         res.browser?.chromeExtensionConnected
           ? `CONNECTED (id=${res.browser.chromeExtensionInfo?.extensionId || "?"}, version=${res.browser.chromeExtensionInfo?.version || "?"}, bridge=${res.browser.chromeExtensionBridgeUrl})`
-          : `NOT CONNECTED (bridge=${res.browser?.chromeExtensionBridgeUrl} — fail-closed for "chrome" until loaded in chrome://extensions)`
+          : `${res.browser?.chromeExtensionReconnecting ? "RECONNECTING" : "NOT CONNECTED"} (bridge=${res.browser?.chromeExtensionBridgeUrl} — fail-closed for "chrome" until loaded in chrome://extensions)`
       }`
     );
     const prof = res.browser?.chromeExtensionProfileCheck;
