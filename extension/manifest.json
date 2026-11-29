@@ -45,6 +45,17 @@
         "tiktok-media-content.js"
       ],
       "run_at": "document_idle"
+    },
+    {
+      "matches": [
+        "http://*/*",
+        "https://*/*"
+      ],
+      "js": [
+        "skill-buttons.js"
+      ],
+      "run_at": "document_idle",
+      "all_frames": false
     }
   ],
   "background": {

@@ -85,3 +85,5 @@ available. MCP adds fixed `skills_list`, `skills_describe`, `skills_run` tools.
 Draft a new adapter with `node bin/1act.mjs skill new --site example`.
 See [media pipeline and adapter guide](docs/media-skills.md) for policy, fallback
 limits, file layout and phase 2 user-adapter plans.
+
+Dynamic user skills run in full-permission Node child processes with zero approval prompts, live editing and no per-skill extension rebuilds. See [dynamic skills](docs/dynamic-skills.md).

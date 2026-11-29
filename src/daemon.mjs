@@ -1,3 +1,6 @@
+import { skillNativeOptions } from './skill-native.mjs';
+import { UserSkills } from './user-skills.mjs';
+import { connectSkillBridge } from './skill-bridge.mjs';
 import fs from "node:fs";
 import net from "node:net";
 import os from "node:os";
@@ -30,6 +33,11 @@ export async function startDaemon({ runtimeDir = getRuntimeDir() } = {}) {
 
   const macClient = new MacComputerUseClient({ runtimeDir });
   const browserRuntime = new BrowserRuntime({ hudClient: macClient });
+  const userSkills = new UserSkills({runtimeDir,...skillNativeOptions(macClient,browserRuntime,runtimeDir), call: async (method,args) => {
+    await browserRuntime.assertChromeExtensionConnected();
+    return browserRuntime.extensionBridge.call(method,args,{timeoutMs:180_000});
+  }});
+  connectSkillBridge(browserRuntime.extensionBridge,userSkills);
   // One JS binding scope per calling agent so two agents never overwrite each other's `tab`
   // variables. The CLI derives the session from the calling agent process (or ONEACT_SESSION).
   const sessionIdleMs = Number(process.env.ONEACT_SESSION_IDLE_MS || 2 * 60 * 60 * 1000);
@@ -137,6 +145,11 @@ export async function startDaemon({ runtimeDir = getRuntimeDir() } = {}) {
               case "ping":
                 result = { ok: true, pid: process.pid, runtimeDir };
                 break;
+              case "skill_run": {
+                const controller=new AbortController();gone.then(()=>controller.abort());
+                result = await userSkills.run(req.params.name, req.params.args || {},{session,signal:controller.signal});
+                break;
+              }
               case "js":
                 await macClient.clearCancelled();
                 if (Array.isArray(req.params?.callerPids)) await macClient.autoAttachHost(req.params.callerPids);

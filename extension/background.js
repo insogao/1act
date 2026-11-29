@@ -1,3 +1,5 @@
+import { skillRpc } from './skill-runtime.js';
+import { matchesSkillSite } from './skill-sites.js';
 import { runMedia } from "./media/registry.js";
 /**
  * 1Act MV3 Chrome Extension Background Service Worker.
@@ -261,6 +263,9 @@ async function findTargetWindowId() {
 }
 
 async function handleRpc(method, params = {}) {
+  if (['skillOpenTab','skillCloseTab','skillTab','skillSave'].includes(method)) return skillRpc(method,params,{cdp:cdpSend});
+  if(method==='skillButtonSpecs'){await chrome.storage.local.set({skillButtonSpecs:params.specs});return {};}
+  if(method==='skillButtonResult'){const p=skillButtonPending.get(params.id);if(p){clearTimeout(p.timer);skillButtonPending.delete(params.id);p.reply(params.error?{ok:false,error:params.error}:{ok:true,result:params.result});}return {};}
   switch (method) {
     case "ping":
       return { ok: true, extensionId: chrome.runtime.id, version: chrome.runtime.getManifest().version };
@@ -471,7 +476,12 @@ async function handleRpc(method, params = {}) {
 }
 
 // --- Chrome Event Listeners ---
+const skillButtonPending=new Map();
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+  if(msg?.type==='ONEACT_SKILL_SPECS'){chrome.storage.local.get('skillButtonSpecs').then(data=>sendResponse(data.skillButtonSpecs || []));return true;}
+  if(msg?.type==='ONEACT_SKILL_RUN'){
+    (async()=>{if(_sender.id!==chrome.runtime.id||_sender.frameId!==0)throw new Error('Invalid button sender');const specs=(await chrome.storage.local.get('skillButtonSpecs')).skillButtonSpecs || [];const spec=specs.find(s=>s.id===msg.specId);if(!spec||!matchesSkillSite(_sender.url,spec.match))throw new Error('Button unavailable');if(!ws || ws.readyState!==WebSocket.OPEN)throw new Error('1Act daemon is disconnected');const id=crypto.randomUUID();const timer=setTimeout(()=>{skillButtonPending.delete(id);sendResponse({ok:false,error:'Skill button timed out'});},125000);skillButtonPending.set(id,{reply:sendResponse,timer});sendWsEvent('skill_button',{id,skill:spec.skill,index:Number(spec.id.split('-').pop()),hash:spec.hash,pageUrl:_sender.url,args:msg.args});})().catch(e=>sendResponse({ok:false,error:e.message}));return true;
+  }
   if (msg?.type === "ONEACT_TIKTOK_MEDIA_DOWNLOAD") {
     if (_sender.id !== chrome.runtime.id || _sender.frameId !== 0 || !/^https:\/\/(www\.)?tiktok\.com\//.test(_sender.url || "")) {
       sendResponse({ ok: false, error: "TikTok download requires a TikTok page." });

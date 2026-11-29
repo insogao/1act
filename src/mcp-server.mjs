@@ -1,3 +1,6 @@
+import { skillNativeOptions } from './skill-native.mjs';
+import { UserSkills } from './user-skills.mjs';
+import { connectSkillBridge } from './skill-bridge.mjs';
 import fs from "node:fs";
 import { createSkillRegistry, SKILL_META_TOOLS } from "./skill-registry.mjs";
 import os from "node:os";
@@ -22,7 +25,7 @@ export async function runMcpServer() {
 
   const macRuntimeDir =
     process.env.ONEACT_RUNTIME_DIR || path.join(os.homedir(), ".1act", "runtime");
-  const macClient = new MacComputerUseClient({ runtimeDir: macRuntimeDir });
+  const macClient = new MacComputerUseClient({ runtimeDir: macRuntimeDir, ...skillNativeOptions(macClient,browserRuntime,macRuntimeDir) });
   const browserRuntime = new BrowserRuntime({ hudClient: macClient });
   const repl = new CuaReplEngine({
     macClient,
@@ -33,8 +36,10 @@ export async function runMcpServer() {
 
   const skills = createSkillRegistry(async (method, args) => {
     await browserRuntime.assertChromeExtensionConnected();
-    return browserRuntime.extensionBridge.call(method, args, { timeoutMs: method === 'mediaDownload' ? 180_000 : 45_000 });
-  });
+    return browserRuntime.extensionBridge.call(method, args, { timeoutMs: method === 'mediaDownload' || method === 'skillSave' ? 180_000 : 45_000 });
+  }, { runtimeDir: macRuntimeDir, ...skillNativeOptions(macClient,browserRuntime,macRuntimeDir) });
+
+  connectSkillBridge(browserRuntime.extensionBridge, new UserSkills({runtimeDir:macRuntimeDir,...skillNativeOptions(macClient,browserRuntime,macRuntimeDir), call: async (method,args) => {await browserRuntime.assertChromeExtensionConnected();return browserRuntime.extensionBridge.call(method,args,{timeoutMs:180_000});}}));
 
   const send = (msg) => {
     process.stdout.write(JSON.stringify(msg) + "\n");

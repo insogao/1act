@@ -125,3 +125,18 @@ recorded fixture tests and mandatory policy checks. Bundled adapters live in
 User-authored daemon-side adapter loading and network sniffing are phase 2; MV3
 never fetches remote adapter code. Do not reinstall/reload the shared extension to
 try a draft without coordinating with its users.
+
+## Write your own runtime skill
+
+Run `1act skill new NAME --site HOST` (optional `--dir PATH`) or `skill link DIR`.
+Edit skill.json and entry.mjs exporting run(ctx,args); local imports and Node fs,
+child_process and fetch work with the user's full permissions. There is no sandbox,
+approval or confirmation: make safety decisions in your own host tool.
+Discover and run with cua.skills.list/describe/run or `1act skill run/test NAME
+--args JSON`. Edit and rerun immediately: no extension rebuild, reload or restart.
+`publish` records immutable version names; `versions/rollback/pause/resume/remove`
+manage them. Third-party origins and SHA-256 are recorded; modified files are
+reported and remain runnable. `skill logs NAME` shows execution evidence.
+Use ctx.browser/userScripts/computer/media/storage/ui/schedule/events/downloads
+conveniences; background native rules and built-in media policies still apply.
+Read docs/dynamic-skills.md for signatures, operational limits and examples.

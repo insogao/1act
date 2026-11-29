@@ -414,6 +414,7 @@ export class CuaReplEngine {
       browserRuntime: this.browserRuntime,
       nodeRepl,
       screenshotDir: this.screenshotDir,
+      runtimeDir: this.runtimeDir,
       surfaces: this.surfaces,
     });
 

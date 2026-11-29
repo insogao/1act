@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { execFileSync, spawn } from "node:child_process";
 import fs from "node:fs";
-import { scaffoldSkill } from "../src/skill-scaffold.mjs";
+import { skillCli } from "../src/skill-cli.mjs";
 import http from "node:http";
 import net from "node:net";
 import path from "node:path";
@@ -199,7 +199,7 @@ function printHelp() {
   console.log(`1act — Unified Computer Use & Browser Use runtime (cua_repl)
 
 Usage:
-  1act skill new --site <name>  Draft an adapter and page-inspection scratch script
+  1act skill new --site <name>  Create a live skill; also link/install/publish/list/versions/rollback/pause/resume/run/test/logs/remove
   1act docs                 Print the full cua API reference (read this first)
   1act js '<code>'          Execute JavaScript in the persistent cua_repl daemon
   1act js -                 Read JavaScript from stdin (great for multiline blocks)
@@ -358,9 +358,10 @@ async function main() {
   }
 
   if (cmd === 'skill') {
-    const index = argv.indexOf('--site');
-    if (argv[1] !== 'new' || index === -1) throw new Error('Usage: 1act skill new --site <name>');
-    console.log(scaffoldSkill(argv[index + 1]).join('\n'));
+    console.log(JSON.stringify(await skillCli(argv.slice(1), {run: async (name,args) => {
+      await ensureDaemonRunning();
+      return sendDaemonRpc(getSocketPath(), 'skill_run', {name,args});
+    }}), null, 2));
     return;
   }
 

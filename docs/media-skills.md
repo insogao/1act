@@ -100,3 +100,5 @@ The final `npm test` passed 33 unit tests and all integration checks, including
 MCP discovery through its isolated server.
 Live extension installation/reload, real page buttons, network/CDN behavior and
 saved-file decoding require the integrating agent's coordinated end-to-end run.
+
+The phase-1 adapter scaffold remains available programmatically for compatibility. The CLI now creates daemon-side user skills; see [dynamic skills](dynamic-skills.md).

@@ -1,5 +1,5 @@
 import { domMedia, inTab } from "./blocks.js";
-async function waitForPage(tabId) {
+export async function waitForPage(tabId) {
   return new Promise((resolve, reject) => {
     const finish = (error) => {
       clearTimeout(timer);

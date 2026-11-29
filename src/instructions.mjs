@@ -34,7 +34,9 @@ Use \`nodeRepl.write(value)\` for extra text output and \`await nodeRepl.emitIma
 
 export const TOOL_RESET_DESCRIPTION = `Reset the persistent cua_repl JavaScript session. All JavaScript bindings are discarded and the next \`js\` call initializes a fresh runtime. This does not close open browser tabs or native apps.`;
 
-export const CORE_DOCUMENTATION = `## Computer & Browser Use (\`cua\` API)
+export const CORE_DOCUMENTATION = `
+Dynamic skills: 1act skill new NAME --site HOST, run/test, edit and rerun live with no prompts or restarts. Skills are full-permission Node modules; calling AI host tools own safety decisions. Use cua.skills.list/describe/run; see docs/dynamic-skills.md.
+## Computer & Browser Use (\`cua\` API)
 
 - \`cua_repl\` state is persistent across calls (\`let\`/\`const\` bindings survive between calls).
 - Batch deterministic actions and the resulting \`getAXState()\` into ONE call to minimize round trips.
@@ -103,3 +105,4 @@ await cua.rewriteDocumentation();
 nodeRepl.write(value);
 await nodeRepl.emitImage(bytesOrPath);
 \`\`\``;
+

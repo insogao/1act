@@ -1,3 +1,4 @@
+import { UserSkills } from './user-skills.mjs';
 import { listSites } from '../extension/media/registry.js';
 
 // Independent design informed by AnyUse's MIT meta_tools.py (fixed discovery /
@@ -16,7 +17,8 @@ const schemas = {
   'media.download': { type: 'object', properties: { url, kinds: { type: 'array', items: { type: 'string', enum: kinds } }, subdir: { type: 'string', description: 'Relative directory under Downloads, default 1Act/<site>.' } }, required: ['url'], additionalProperties: false },
   'media.sites': { type: 'object', properties: {}, additionalProperties: false },
 };
-export function createSkillRegistry(call) {
+export function createSkillRegistry(call, options = {}) {
+  const users = options.users || new UserSkills({ ...options, call });
   const lookup = name => {
     const definition = definitions.find(skill => skill.name === name);
     if (!definition) throw new Error(`Unknown skill: ${name}`);
@@ -24,13 +26,15 @@ export function createSkillRegistry(call) {
   };
   return Object.freeze({
     list() {
-      return definitions.map(({ name, summary }) => ({ name, summary, sites: ['x.com', 'twitter.com', 'tiktok.com'], source: 'builtin', kinds: [...kinds] }));
+      return definitions.map(({ name, summary }) => ({ name, summary, sites: ['x.com', 'twitter.com', 'tiktok.com'], source: 'builtin', status: 'ready', kinds: [...kinds] })).concat(users.list());
     },
     describe(name) {
+      if (!definitions.some(d => d.name === name)) return users.describe(name);
       const { summary } = lookup(name);
       return structuredClone({ name, summary, params: schemas[name], returns: name === 'media.sites' ? '[{name, sites, kinds}]' : `{adapter: string|null, site, warning?, id?, user?, permission?, ${name.endsWith('download') ? 'files: [{kind, filename, state, path, downloadId, ...}]' : 'items: [{kind, variants: [{url, bitrate?, width?, height?, mime?}], url, filename, needsPageContext?, fromQuote?, sourcePostId?, ...}]'}}`, policy, example: name === 'media.sites' ? 'await cua.skills.run("media.sites", {});' : `await cua.skills.run(${JSON.stringify(name)}, { url: "https://x.com/NASA/status/2125641758432284978" });` });
     },
-    async run(name, args = {}) {
+    async run(name, args = {}, options = {}) {
+      if (!definitions.some(d => d.name === name)) return users.run(name, args, options);
       const definition = lookup(name);
       if (!args || typeof args !== 'object' || Array.isArray(args)) throw new Error('Skill args must be an object.');
       const schema = schemas[name];
@@ -45,7 +49,7 @@ export function createSkillRegistry(call) {
 }
 
 export const SKILL_META_TOOLS = [
-  { name: 'skills_list', description: 'List compact built-in skill metadata; use skills_describe for details.', inputSchema: { type: 'object', properties: {}, additionalProperties: false } },
+  { name: 'skills_list', description: 'List compact built-in and user skill metadata; use skills_describe for details.', inputSchema: { type: 'object', properties: {}, additionalProperties: false } },
   { name: 'skills_describe', description: 'Describe one skill: parameters, result, mandatory policy, limits and example.', inputSchema: { type: 'object', properties: { name: { type: 'string' } }, required: ['name'], additionalProperties: false } },
   { name: 'skills_run', description: 'Run one described skill through the same mandatory policy gates as cua.skills.run.', inputSchema: { type: 'object', properties: { name: { type: 'string' }, args: { type: 'object' } }, required: ['name'], additionalProperties: false } },
 ];

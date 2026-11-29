@@ -12,6 +12,7 @@ export function createCuaApi({
   browserRuntime,
   nodeRepl,
   screenshotDir,
+  runtimeDir,
   surfaces = { computer: true, browser: true },
 }) {
   const diffTracker = new AXDiffTracker();
@@ -381,13 +382,17 @@ export function createCuaApi({
 
     const skillRegistry = createSkillRegistry(async (method, args) => {
       await browserRuntime.assertChromeExtensionConnected();
-      return browserRuntime.extensionBridge.call(method, args, { timeoutMs: method === 'mediaDownload' ? 180_000 : 45_000 });
-    });
+      return browserRuntime.extensionBridge.call(method, args, { timeoutMs: method === 'mediaDownload' || method === 'skillSave' ? 180_000 : 45_000 });
+    }, { runtimeDir: macClient.runtimeDir || runtimeDir, computerCall: async(id,method,args) => {
+      const app=await cua.getApp(id);
+      if(!['getAXState','getScreenshot','click','drag','scroll','pressKey','typeText','paste','setValue','selectText'].includes(method))throw new Error('Unsupported App method');
+      return app[method](...args);
+    }, uiCall:async(method,args)=>{if(method==='ui.preview'){await macClient.pipUpsert(args[0]);return {updated:true};}nodeRepl.write(String(args[0]));return {logged:true};} });
     cua.skills = {
       list() { const result = skillRegistry.list(); maybeEmitJson(result); return result; },
       describe(name) { const result = skillRegistry.describe(name); maybeEmitJson(result); return result; },
       async run(name, args = {}, options) {
-        const result = await skillRegistry.run(name, args);
+        const result = await skillRegistry.run(name, args, options);
         maybeEmitJson(result, options);
         return result;
       },
