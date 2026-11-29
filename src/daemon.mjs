@@ -152,7 +152,11 @@ export async function startDaemon({ runtimeDir = getRuntimeDir() } = {}) {
                 socket.write(JSON.stringify({ id: req.id, event: "started", waitedMs: release.waitedMs }) + "\n");
               }
             }
-            if(browserRuntime.extensionBridge.isConnected)await browserRuntime.extensionBridge.call("touchSession",{sessionId:session});
+            // Best-effort activity heartbeat for idle turn-end cleanup. Never block a request on it:
+            // an older extension (before reload) does not know this RPC, and ext_reload must still work.
+            if (browserRuntime.extensionBridge.isConnected) {
+              browserRuntime.extensionBridge.call("touchSession", { sessionId: session }).catch(() => {});
+            }
             let result;
             switch (req.method) {
               case "ping":
