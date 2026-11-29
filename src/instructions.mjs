@@ -83,6 +83,19 @@ await cua.x.resolveMedia("https://x.com/<user>/status/<id>"); // { id, user, tex
 await cua.x.downloadMedia(postUrl, { kinds?: ["video"], subdir?: "1Act/X" }); // saves via Chrome Downloads -> { files: [{ state, path }] }
 \`\`\`
 
+### Skills: TikTok video
+Runs in real Chrome via 1Act's extension. One explicitly requested public video at a time.
+Only creator-enabled Save video downloads are allowed: downloadSetting must be 0;
+disabled, unknown, private, removed or restricted items fail. Uses TikTok's downloadAddr
+with its existing watermark; no playback/DRM bypass, no bulk crawl, no short URLs.
+Opens and closes a dedicated inactive tab; does not disturb existing tabs.
+\`\`\`typescript
+await cua.tiktok.resolveMedia("https://www.tiktok.com/@<user>/video/<id>"); // { id, user, permission, items }
+await cua.tiktok.downloadMedia(videoUrl); // Downloads/1Act/TikTok -> { files: [{ state: "complete", path }] }
+\`\`\`
+TikTok pages/feeds also have a Save video (1Act) button when a single target is identifiable.
+Page fetch/CORS, sign-in challenges or unavailable download renditions fail with an error.
+
 ### Discovery & Output
 \`\`\`typescript
 await cua.getState(); // apps + browsers + tabs

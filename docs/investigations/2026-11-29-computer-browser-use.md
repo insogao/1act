@@ -450,3 +450,16 @@ AX 降噪（对应第二轮“1Act 字符量约为 Codex 两倍”）：
 - 未验证：文件内容本身（读取 `~/Downloads` 被 macOS 隐私保护拦截，未替用户批准系统提示）；图片/GIF/多媒体帖子；受保护或已删除帖子的报错；TikTok。
 - 子代理实测（Gemini 4 Hydrogen，经 delegate_task，只给用户原话和 SKILL.md）：一次成功下载 `NASA_2124940993489162256.mp4`（1920×1080，10.4 Mbps，complete）。它反馈两点困惑：首次 `js` 调用没看到 API 说明（说明每个守护进程会话只打印一次，已被之前的调用用掉）；`resolveMedia` 不打印结果。已加 `1act docs` 命令随时打印 API 说明、SKILL.md 首段提示先运行它；`resolveMedia` 改为打印摘要。窗口层级记录中 Chrome 未到最上层。
 - 导航等待：Chrome 标签的 click、Return、back、forward 之后，若 0.7 秒内开始导航则等待加载完成（≤10 秒）。复测：点击 example.com 的 “Learn more” 后立即 `getAXState()`，已是 IANA “Example Domains” 页面。扩展 `getTabMeta` 新增 `status` 字段。
+
+## TikTok 单视频下载（2026-11-29，独立工作树）
+
+新增 `cua.tiktok.resolveMedia/downloadMedia` 与页面按钮。创作者权限按网页
+`author.downloadSetting` 判定：只接受数值 0；若 item 同时提供 downloadSetting，
+也必须为 0。未知、禁用、私密、移除及缺少下载版本均拒绝；只取 downloadAddr，
+不回退播放地址。文件保存为 `Downloads/1Act/TikTok/`。
+
+1Act CLI/扩展后台页面观察确认两例：官方公开视频的 permission=0 且带凭据/Referer
+GET 返回 200 video/mp4；另一公开视频 permission=3、downloadAddr 为空。尚未安装
+该工作树扩展，页面按钮和实际保存仍是待验证项。商店页脚本受 Chrome 限制，未读取
+列表；遗留的本次自建商店 tab 需按 ID 定向清理，不能清理整个共享 session。
+证据、参考实现、许可及开放项见 [TikTok 调查](2026-11-29-tiktok-media.md)。

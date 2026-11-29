@@ -411,6 +411,22 @@ export function createCuaApi({
       },
     };
 
+    // Single requested public video; the extension verifies creator download permission.
+    cua.tiktok = {
+      async resolveMedia(videoUrl, options) {
+        await browserRuntime.assertChromeExtensionConnected();
+        const result = await browserRuntime.extensionBridge.call("tiktokMediaResolve", { url: String(videoUrl) }, { timeoutMs: 45_000 });
+        maybeEmitText(`TikTok video ${result.id} (@${result.user}): Save video enabled\n  ${result.items[0].filename}`, options);
+        return result;
+      },
+      async downloadMedia(videoUrl) {
+        await browserRuntime.assertChromeExtensionConnected();
+        const result = await browserRuntime.extensionBridge.call("tiktokMediaDownload", { url: String(videoUrl) }, { timeoutMs: 180_000 });
+        maybeEmitText(`TikTok video ${result.id} (@${result.user}): saved\n  ${result.files[0].path || result.files[0].filename}`);
+        return result;
+      },
+    };
+
     cua.getTab = async (reference, options = {}) => {
       const managed = await browserRuntime.getTab(reference, options);
       const tab = bindBrowserTab(managed);

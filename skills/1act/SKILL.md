@@ -84,3 +84,29 @@ await cua.x.downloadMedia("https://x.com/NASA/status/2125641758432284978"); // b
 ```
 
 On x.com the extension also adds a "Download media (1Act)" button to posts with video, GIFs or photos. One post per user request; no bulk crawling. Protected, removed or restricted posts fail with a clear error; report it instead of trying other sources. To collect post links from a page, use `tab.evaluate(...)` (the AX tree does not include link URLs).
+
+
+## TikTok: save one creator-enabled video
+
+Use the user's real Chrome through the **1Act extension**, not built-in CUA.
+
+```javascript
+await cua.tiktok.resolveMedia("https://www.tiktok.com/@tiktok/video/7106594312292453675");
+await cua.tiktok.downloadMedia("https://www.tiktok.com/@tiktok/video/7106594312292453675");
+```
+
+Downloads go to `Downloads/1Act/TikTok/`. One explicitly user-requested video per call;
+never enumerate feeds to bulk-download. The extension creates a dedicated inactive tab
+and closes it after resolution/download, without claiming existing tabs. A page/feed
+button also saves one unambiguous video on click.
+
+Respect creators: only explicit `downloadSetting: 0` is accepted (item and author flags,
+when present, must both allow it). `3` is disabled; other/unknown values fail closed.
+Private/removed/restricted videos fail. Only `video.downloadAddr` is used; retain the
+provided watermark, never substitute `playAddr`, remove watermarks or bypass DRM.
+Short links are unsupported: supply the full `https://www.tiktok.com/@user/video/id` URL.
+Cookies and Referer come from the dedicated TikTok page's fetch; CORS, challenges,
+missing permission or download rendition errors must be reported without bypasses.
+`resolveMedia` reports permission and rendition metadata; `downloadMedia` rechecks it
+on a fresh page and waits for Chrome's terminal completion. See the
+[permission evidence and limitations](../../docs/investigations/2026-11-29-tiktok-media.md).
