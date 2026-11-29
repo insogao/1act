@@ -457,3 +457,16 @@ AX 降噪（对应第二轮“1Act 字符量约为 Codex 两倍”）：
 此前“图片/GIF/多媒体帖子未验证”的条目已有新证据：[详细记录及开放边界](2026-11-29-x-media.md)。仅用 Node 导入仓库扩展解析器并请求公开 embed 数据，无 Chrome 操作、扩展重载、下载或 Codex CUA。单图、双图、四图、GIF→MP4、混合图/视频、引用 NASA 图像和单视频均解析正确，返回媒体 URL 的单次 HEAD 为 200 且 content-type 匹配；引用媒体新增 `fromQuote`、`sourcePostId` 和文件名 quote 标识。图片格式/编号、受保护/敏感/墓碑/空结果错误，以及照片/GIF 按钮重渲染去重由确定性测试覆盖。
 
 开放项更新：真实受保护账户样例、用户 Chrome 中新按钮行为和最终下载文件解码仍未验证；公开 embed 不区分删除、保护和部分敏感限制，因此只报告可知范围，不声称可下载所有受限帖子。旧 GIF 样例已 tombstone、两个引用样例只有文字等反例保留在 evidence JSON 中。TikTok 不在本次范围。
+
+## TikTok 单视频下载（2026-11-29，独立工作树）
+
+新增 `cua.tiktok.resolveMedia/downloadMedia` 与页面按钮。创作者权限按网页
+`author.downloadSetting` 判定：只接受数值 0；若 item 同时提供 downloadSetting，
+也必须为 0。未知、禁用、私密、移除及缺少下载版本均拒绝；只取 downloadAddr，
+不回退播放地址。文件保存为 `Downloads/1Act/TikTok/`。
+
+1Act CLI/扩展后台页面观察确认两例：官方公开视频的 permission=0 且带凭据/Referer
+GET 返回 200 video/mp4；另一公开视频 permission=3、downloadAddr 为空。尚未安装
+该工作树扩展，页面按钮和实际保存仍是待验证项。商店页脚本受 Chrome 限制，未读取
+列表；遗留的本次自建商店 tab 需按 ID 定向清理，不能清理整个共享 session。
+证据、参考实现、许可及开放项见 [TikTok 调查](2026-11-29-tiktok-media.md)。

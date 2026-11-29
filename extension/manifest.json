@@ -24,8 +24,24 @@
   ],
   "content_scripts": [
     {
-      "matches": ["https://x.com/*", "https://twitter.com/*", "https://mobile.x.com/*"],
-      "js": ["x-media-content.js"],
+      "matches": [
+        "https://x.com/*",
+        "https://twitter.com/*",
+        "https://mobile.x.com/*"
+      ],
+      "js": [
+        "x-media-content.js"
+      ],
+      "run_at": "document_idle"
+    },
+    {
+      "matches": [
+        "https://www.tiktok.com/*",
+        "https://tiktok.com/*"
+      ],
+      "js": [
+        "tiktok-media-content.js"
+      ],
       "run_at": "document_idle"
     }
   ],

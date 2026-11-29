@@ -12,6 +12,7 @@
  * - Safe idle hot-reload (`reload_extension`) & fast 500ms initial reconnect
  */
 import { resolveXMedia, downloadXMedia } from "./x-media.js";
+import { resolveTikTokMedia, downloadTikTokMedia } from "./tiktok-media.js";
 
 
 const BRIDGE_URL = "ws://127.0.0.1:18923";
@@ -404,6 +405,12 @@ async function handleRpc(method, params = {}) {
       return { ok: true, closedTabIds };
     }
 
+    case "tiktokMediaResolve":
+      return resolveTikTokMedia(params.url);
+
+    case "tiktokMediaDownload":
+      return downloadTikTokMedia(params.url);
+
     case "xMediaResolve":
       return resolveXMedia(params.url);
 
@@ -459,6 +466,16 @@ async function handleRpc(method, params = {}) {
 
 // --- Chrome Event Listeners ---
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+  if (msg?.type === "ONEACT_TIKTOK_MEDIA_DOWNLOAD") {
+    if (_sender.id !== chrome.runtime.id || _sender.frameId !== 0 || !/^https:\/\/(www\.)?tiktok\.com\//.test(_sender.url || "")) {
+      sendResponse({ ok: false, error: "TikTok download requires a TikTok page." });
+      return;
+    }
+    downloadTikTokMedia(msg.url)
+      .then((result) => sendResponse({ ok: true, result }))
+      .catch((err) => sendResponse({ ok: false, error: err instanceof Error ? err.message : String(err) }));
+    return true;
+  }
   if (msg?.type === "ONEACT_X_MEDIA_DOWNLOAD") {
     downloadXMedia(msg.url)
       .then((result) => sendResponse({ ok: true, result }))

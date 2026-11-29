@@ -21,3 +21,19 @@ test("App preserves foreground options for drag, scroll and Unicode input", asyn
     ["typeText", "fixture", "目录😀", { foreground: true }],
   ]);
 });
+
+test("TikTok API uses Chrome extension RPCs and returns results", async () => {
+  const calls = [];
+  const resolved = { id: '12345', user: 'creator', permission: { allowed: true }, items: [{ filename: 'creator_12345.mp4' }] };
+  const downloaded = { id: '12345', user: 'creator', files: [{ state: 'complete', path: '/Downloads/1Act/TikTok/creator_12345.mp4' }] };
+  const cua = createCuaApi({
+    nodeRepl: { write() {} }, surfaces: { computer: false, browser: true },
+    browserRuntime: {
+      assertChromeExtensionConnected: async () => calls.push('connected'),
+      extensionBridge: { call: async (method, params) => { calls.push([method, params]); return method === 'tiktokMediaResolve' ? resolved : downloaded; } },
+    },
+  });
+  assert.equal(await cua.tiktok.resolveMedia('https://www.tiktok.com/@creator/video/12345'), resolved);
+  assert.equal(await cua.tiktok.downloadMedia('https://www.tiktok.com/@creator/video/12345'), downloaded);
+  assert.deepEqual(calls.map((c) => Array.isArray(c) ? c[0] : c), ['connected', 'tiktokMediaResolve', 'connected', 'tiktokMediaDownload']);
+});

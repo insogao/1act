@@ -93,3 +93,28 @@ On x.com the extension also adds a "Download media (1Act)" button to posts with 
 Resolution returns `{ id, user, text, items }`. Each item has `kind` (`photo`, `video`, or `animated_gif`), `url`, `filename`, `fromQuote`, `sourcePostId`, and optional `bitrate`. Photos use original-size URLs (`name=orig`) and matching file extensions; GIFs download as MP4. Multi-photo and mixed posts retain media order with numbered filenames. Quoted media is included, marked `fromQuote: true`, with `_quote_<sourcePostId>` in its filename; `sourcePostId` identifies the actual media source. Downloads preserve these fields in `files`.
 
 The button is attached to the current action bar and is restored after re-render without duplicates. Resolution fails rather than silently returning incomplete media when an advertised item is unavailable or has no MP4 variant. Posts without media fail explicitly. The public embed service can return the same tombstone, empty body, or denial for removed, protected, and sensitive/age-restricted posts; 1Act reports that ambiguity and never uses cookies, authenticated API fallbacks, or automatic sensitive-content reveal. Publicly served sensitive media can resolve, but login-only media cannot. External cards, livestreams/HLS-only media, reply-parent media, and bulk downloads are outside this skill.
+
+## TikTok: save one creator-enabled video
+
+Use the user's real Chrome through the **1Act extension**, not built-in CUA.
+
+```javascript
+await cua.tiktok.resolveMedia("https://www.tiktok.com/@tiktok/video/7106594312292453675");
+await cua.tiktok.downloadMedia("https://www.tiktok.com/@tiktok/video/7106594312292453675");
+```
+
+Downloads go to `Downloads/1Act/TikTok/`. One explicitly user-requested video per call;
+never enumerate feeds to bulk-download. The extension creates a dedicated inactive tab
+and closes it after resolution/download, without claiming existing tabs. A page/feed
+button also saves one unambiguous video on click.
+
+Respect creators: only explicit `downloadSetting: 0` is accepted (item and author flags,
+when present, must both allow it). `3` is disabled; other/unknown values fail closed.
+Private/removed/restricted videos fail. Only `video.downloadAddr` is used; retain the
+provided watermark, never substitute `playAddr`, remove watermarks or bypass DRM.
+Short links are unsupported: supply the full `https://www.tiktok.com/@user/video/id` URL.
+Cookies and Referer come from the dedicated TikTok page's fetch; CORS, challenges,
+missing permission or download rendition errors must be reported without bypasses.
+`resolveMedia` reports permission and rendition metadata; `downloadMedia` rechecks it
+on a fresh page and waits for Chrome's terminal completion. See the
+[permission evidence and limitations](../../docs/investigations/2026-11-29-tiktok-media.md).
