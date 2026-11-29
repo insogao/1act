@@ -10,8 +10,9 @@ vs immutable versions), versions/rollback/pause/uninstall, execution logs, full 
 surface (browser, userScripts, computer use, fs, shell, media, net, storage, ui, schedule/events).
 
 Remaining light-weight safeguards (they never block normal AI work):
-- Third-party skills (imported from URL/zip/git, i.e. written by someone else): record source and
-  sha256, refuse to load if files were tampered with after install, one confirmation at install.
+- Third-party skills (imported from URL/zip/git): record source and sha256 so list/logs can show
+  origin and "modified since install". No prompt, no refusal — the AI decides, guarded by its own
+  host tool (Codex/Claude safety rails). 1Act adds zero human-in-the-loop steps.
 - Page scripts run in Chrome's USER_SCRIPT world so web pages themselves cannot call 1Act skills.
 - Logs of every run for debugging and undo.
 - Product rules unrelated to security stay: background input never raises the target (AGENTS.md),
