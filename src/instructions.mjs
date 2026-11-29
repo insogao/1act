@@ -1,5 +1,5 @@
-import { fileURLToPath } from "node:url";
-const extensionDirectory = fileURLToPath(new URL("../extension", import.meta.url));
+import { DEFAULT_EXTENSION_DIR } from "./chrome-extension-bridge.mjs";
+const extensionDirectory = DEFAULT_EXTENSION_DIR;
 
 export const TOOL_JS_DESCRIPTION = `Control native macOS apps or browsers by reading or operating UI via a persistent JavaScript REPL (\`cua\` API).
 
@@ -20,8 +20,9 @@ let app = await cua.getApp("Calculator");
 
 Open a URL in your real Chrome browser (\`"chrome"\`, default via 1Act Chrome Extension) or explicit isolated Chromium (\`"iab"\`):
 \`\`\`javascript
-let tab = await cua.createBrowserTab("chrome", "https://example.com", { sessionName: "🔎 Task" });
+let tab = await cua.createBrowserTab("chrome", "https://example.com", { sessionName: "公证" });
 \`\`\`
+\`sessionName\` is the tab-group label, shown as "✦ 公证 ›": give 2–4 Chinese characters or one short word in the user's language (no emoji). A single tab is not grouped; the group appears once a session has two or more tabs. \`requestUserTakeover\` moves the tab out of the group, next to the user's current tab.
 *(Strict fail-closed policy: if \`"chrome"\` fails because the Chrome Extension is not connected, do NOT silently fall back to headless \`"iab"\` — tell the user to load \`${extensionDirectory}\` in \`chrome://extensions\`.)*
 
 Bind an existing tab by ID or exact URL:
@@ -87,7 +88,7 @@ cua.user.openTabs(): Promise<any[]>; // list unleased user tabs
 cua.user.claimTab(tab): Promise<Tab>; // explicit control, does not regroup; close releases user tabs
 // turnEnded closes unmarked agent tabs by default; marks are turn-scoped, latest wins.
 // Deliverable: keep and ungroup. Handoff: keep grouped. Idle turn end: 10 minutes (ONEACT_TURN_IDLE_MINUTES).
-// Takeover: request, tell user what to do, end turn or wait. No focus without user gesture (opt-in ONEACT_TAKEOVER_AUTO_FOCUS=1).
+// Takeover: request, tell user what to do, end turn or wait. The tab and its Chrome window come to the front automatically (the user must act); opt out with ONEACT_TAKEOVER_AUTO_FOCUS=0.
 // Escape hatch for advanced DOM locators: tab.playwright (Playwright Page)
 \`\`\`
 
@@ -108,7 +109,7 @@ await cua.listApps();
 await cua.getApp("Notes"); // launches if needed & emits full AX state
 await cua.listBrowsers();
 await cua.getBrowser({ id: "chrome" });
-await cua.createBrowserTab("chrome", "https://example.com", { sessionName: "🔎 Task" });
+await cua.createBrowserTab("chrome", "https://example.com", { sessionName: "调研" });
 await cua.getTab(tabId, { browser?: string });
 await cua.listTabs({ browser?: string });
 await cua.rewriteDocumentation();

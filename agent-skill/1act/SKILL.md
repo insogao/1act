@@ -22,3 +22,8 @@ Essentials:
 - Ready-made skills: `await cua.skills.list()` (e.g. `media.download` for X/TikTok). Missing a capability? Create one: `1act skill new <name>` (see `1act skill --help`).
 - When a page needs the user (login, captcha): `await tab.requestUserTakeover("authentication")`, tell the user, and wait.
 - When done, run `1act turn-ended` so temporary tabs are cleaned up. Only close tabs you created.
+
+## References
+
+- [Install or update 1Act](references/install.md) — read when `1act` is not found or `1act docs` fails.
+- Site learnings: [x.com](learnings/x-com.md), [tiktok.com](learnings/tiktok.md).

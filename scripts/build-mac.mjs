@@ -268,6 +268,9 @@ function main() {
   writeInfoPlist();
   generateIcons();
   fs.cpSync(path.join(ROOT, "extension"), path.join(RESOURCES_DIR, "extension"), { recursive: true, force: true });
+  // Bundled agent skill: the app links ~/.1act/agent-skill/1act here on every launch (like ego lite).
+  fs.rmSync(path.join(RESOURCES_DIR, "agent-skill"), { recursive: true, force: true });
+  fs.cpSync(path.join(ROOT, "agent-skill"), path.join(RESOURCES_DIR, "agent-skill"), { recursive: true, force: true });
 
   console.log(`Compiling ${swiftFiles.length} Swift source files into 1Act.app...`);
   execFileSync(
@@ -309,6 +312,12 @@ function main() {
 
   console.log(`Signing 1Act.app with identity: ${identity}`);
   execFileSync("codesign", codesignArgs, { stdio: "inherit" });
+
+  // `npm run release` only needs the built bundle; it embeds the runtime, re-signs and notarizes.
+  if (process.env.ONEACT_BUILD_ONLY === "1") {
+    console.log(`Built (not installed): ${APP_DIR}`);
+    return;
+  }
 
   // Sync signed app bundle to ~/.1act/1Act.app using ditto to preserve code signature & xattrs
   fs.mkdirSync(INSTALLED_ROOT, { recursive: true });

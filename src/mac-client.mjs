@@ -11,17 +11,26 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 export const REPO_APP_DIR = path.resolve(__dirname, "../native/mac/1Act.app");
 export const INSTALLED_APP_DIR = path.join(os.homedir(), ".1act", "1Act.app");
 
+// Release builds run this code from inside the app (1Act.app/Contents/Resources/runtime/src):
+// that app is the one to talk to.
+export const BUNDLED_APP_DIR = (() => {
+  const m = __dirname.match(/^(.*?\.app)\/Contents\/Resources\/runtime\//);
+  return m ? m[1] : null;
+})();
+
 function appBinaryPath(appDir) {
   return path.join(appDir, "Contents", "MacOS", "1Act");
 }
 
 export function resolveMacAppBundle() {
+  if (BUNDLED_APP_DIR && fs.existsSync(appBinaryPath(BUNDLED_APP_DIR))) return BUNDLED_APP_DIR;
   if (fs.existsSync(appBinaryPath(INSTALLED_APP_DIR))) return INSTALLED_APP_DIR;
   if (fs.existsSync(appBinaryPath(REPO_APP_DIR))) return REPO_APP_DIR;
   return INSTALLED_APP_DIR;
 }
 
 export function ensureInstalledAppBundle() {
+  if (BUNDLED_APP_DIR && fs.existsSync(appBinaryPath(BUNDLED_APP_DIR))) return BUNDLED_APP_DIR;
   if (fs.existsSync(appBinaryPath(INSTALLED_APP_DIR))) {
     return INSTALLED_APP_DIR;
   }
@@ -37,6 +46,7 @@ export function ensureInstalledAppBundle() {
 }
 
 export function resolveMacBinary() {
+  if (BUNDLED_APP_DIR && fs.existsSync(appBinaryPath(BUNDLED_APP_DIR))) return appBinaryPath(BUNDLED_APP_DIR);
   const installedBin = appBinaryPath(INSTALLED_APP_DIR);
   if (fs.existsSync(installedBin)) return installedBin;
   const repoBin = appBinaryPath(REPO_APP_DIR);
@@ -389,6 +399,12 @@ export class MacComputerUseClient {
       { presentationId, mode, title, ...(base64 ? { base64 } : {}), ...(pid ? { pid } : {}) },
       { timeoutMs: 3000 }
     ).catch(() => {});
+  }
+
+  /** Live frame for an existing card; never reorders or reopens cards. */
+  async pipFrame({ presentationId, base64 } = {}) {
+    if (!this.hudEnabled || !presentationId || !base64) return;
+    await this.request("pip_frame", { presentationId, base64 }, { timeoutMs: 2000 }).catch(() => {});
   }
 
   async pipCursor({ presentationId, nx, ny, click = false } = {}) {

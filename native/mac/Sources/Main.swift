@@ -78,7 +78,7 @@ struct LaunchConfig {
 final class OneActAppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelegate {
   let config: LaunchConfig
   let writer = StdoutWriter()
-  let pipStack = PIPStackController()
+  let pipStack = PIPHostRouter()
   let cursorWindow = ComputerUseCursorWindowController()
   let permissionWizard = PermissionWindowController()
   let engine = MacComputerUseEngine()
@@ -180,6 +180,11 @@ final class OneActAppDelegate: NSObject, NSApplicationDelegate, UNUserNotificati
         self?.socketServer?.stop()
       }
     )
+    // Background service: menu bar only. The Dock icon appears only while the setup window is open.
+    NSApp.setActivationPolicy(.regular)
+    permissionWizard.onWindowClosed = {
+      DispatchQueue.main.async { NSApp.setActivationPolicy(.accessory) }
+    }
     permissionWizard.showWindow(verifyImmediately: verifyImmediately)
   }
 
@@ -285,6 +290,11 @@ final class OneActAppDelegate: NSObject, NSApplicationDelegate, UNUserNotificati
     }
 
     installSignalHandlers()
+
+    if !config.useStdio {
+      // Like ego lite: on every launch, (re)link the bundled 1Act skill into installed agents.
+      AgentIntegration.setupOnStartup()
+    }
 
     if !config.useStdio {
       setupMainMenu()
@@ -486,6 +496,10 @@ final class OneActAppDelegate: NSObject, NSApplicationDelegate, UNUserNotificati
             content.userInfo = ["presentationId": presentationId]
             center.add(UNNotificationRequest(identifier: presentationId, content: content, trigger: nil))
           }
+        case "pip_frame":
+          if let id = p.str("presentationId"), let b64 = p.str("base64") {
+            pipStack.updateFrame(presentationId: id, base64: b64)
+          }
         case "pip_cursor":
           pipStack.updateCursor(
             presentationId: p.str("presentationId") ?? "default",
@@ -675,7 +689,7 @@ struct OneActAppMain {
 
     let config = LaunchConfig.parse(arguments: args)
     let app = NSApplication.shared
-    app.setActivationPolicy(.regular)
+    app.setActivationPolicy(config.useStdio ? .regular : .accessory)
     let delegate = OneActAppDelegate(config: config)
     app.delegate = delegate
     app.run()

@@ -8,7 +8,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { getRuntimeDir, getSocketPath } from "../src/daemon.mjs";
 import { CORE_DOCUMENTATION } from "../src/instructions.mjs";
-import { ensureInstalledAppBundle, INSTALLED_APP_DIR } from "../src/mac-client.mjs";
+import { ensureInstalledAppBundle, resolveMacAppBundle } from "../src/mac-client.mjs";
 import { runMcpServer } from "../src/mcp-server.mjs";
 import { callerProcessChain } from "../src/presentation-host.mjs";
 
@@ -503,8 +503,8 @@ async function main() {
       if (res.mac?.socketPath) {
         console.log(`  macOS Unix Socket:  ${res.mac.socketPath}`);
       }
-      console.log(`  macOS Accessibility:${res.mac?.accessibility ? " GRANTED" : ` MISSING (run "1act setup" or enable ${INSTALLED_APP_DIR} in System Settings -> Accessibility)`}`);
-      console.log(`  macOS Screen Rec:   ${res.mac?.screenRecording ? "GRANTED" : `MISSING (run "1act setup" or enable ${INSTALLED_APP_DIR} in System Settings -> Screen Recording)`}`);
+      console.log(`  macOS Accessibility:${res.mac?.accessibility ? " GRANTED" : ` MISSING (run "1act setup" or enable ${resolveMacAppBundle()} in System Settings -> Accessibility)`}`);
+      console.log(`  macOS Screen Rec:   ${res.mac?.screenRecording ? "GRANTED" : `MISSING (run "1act setup" or enable ${resolveMacAppBundle()} in System Settings -> Screen Recording)`}`);
     }
     console.log(`  IAB Chromium Binary:${res.browser?.executablePath ? ` ${res.browser.executablePath}` : " NOT FOUND"}`);
     console.log(
@@ -514,6 +514,17 @@ async function main() {
           : `${res.browser?.chromeExtensionReconnecting ? "RECONNECTING" : "NOT CONNECTED"} (bridge=${res.browser?.chromeExtensionBridgeUrl} — fail-closed for "chrome" until loaded in chrome://extensions)`
       }`
     );
+    if (res.browser?.chromeExtensionConnected) {
+      // Step 4 of setup: the per-extension "Allow User Scripts" toggle (page scripts / dynamic skills).
+      let us = null;
+      try {
+        const httpUrl = String(res.browser.chromeExtensionBridgeUrl || "").replace(/^ws/, "http");
+        const r = await fetch(httpUrl, { signal: AbortSignal.timeout(1500) });
+        us = (await r.json()).userScripts;
+      } catch {}
+      const id = res.browser.chromeExtensionInfo?.extensionId || "<id>";
+      console.log(`  Chrome User Scripts:${us == null ? " UNKNOWN" : us.available ? " ENABLED" : ` OFF (open chrome://extensions/?id=${id} and turn on "Allow User Scripts")`}`);
+    }
     const prof = res.browser?.chromeExtensionProfileCheck;
     if (prof) {
       if (prof.installed) {

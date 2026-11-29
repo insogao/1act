@@ -618,7 +618,7 @@ final class PermissionWindowController: NSObject, NSWindowDelegate {
 
     let card3 = PermissionCardView(
       title: "3. Chrome 浏览器扩展（Browser Use · 支持热更新）",
-      description: "连接真实 Chrome（Tab 分组、动态指针、不抢焦点）；完成 1–2 步后可直接让 AI 自动安装，或手动加载",
+      description: "连接真实 Chrome（Tab 分组、动态指针、不抢焦点）；完成 1–2 步后可让 AI 一次装好第 3、4 步，或手动加载",
       pendingActionTitle: "",
       grantedActionTitle: "已连接",
       pendingStatusText: "待连接",
@@ -729,9 +729,13 @@ final class PermissionWindowController: NSObject, NSWindowDelegate {
     pollTimer = nil
   }
 
+  /// The app leaves the Dock again when the setup window closes (menu-bar-only background service).
+  var onWindowClosed: (() -> Void)?
+
   func windowWillClose(_ notification: Notification) {
     stopPolling()
     settingsGuide.dismiss()
+    onWindowClosed?()
   }
 
   /// Explicit preview of the System Settings guide (used by `--preview-settings-guide`).
@@ -1033,17 +1037,19 @@ final class PermissionWindowController: NSObject, NSWindowDelegate {
   private func handleCopyAIPromptAndSkip() {
     let cli = (NSHomeDirectory() as NSString).appendingPathComponent(".1act/bin/1act")
     let prompt = """
-    请使用已授权的 1Act Computer Use 能力，在后台帮我安装 1Act Chrome 浏览器扩展。
+    请使用已授权的 1Act Computer Use 能力，在后台帮我安装 1Act Chrome 浏览器扩展，并开启它的「Allow User Scripts」。
     1Act 命令：\(cli)（下文记作 1act；用 `1act js '<代码>'` 执行，首次调用会打印 API 说明）。
     规则：只用 1Act 操作，不要使用你自带的 Computer Use 或浏览器工具；不要用 open 命令打开网址（Chrome 会跳到前台）；不要激活 Chrome。做不到就停下，告诉我卡在哪一步。
 
-    0. 运行 `1act doctor`。如果 Chrome Extension 显示 CONNECTED，说明已经装好，直接结束。如果 Chrome 没有运行，请我手动打开 Chrome 后再继续。
+    0. 运行 `1act doctor`。如果 Chrome Extension 显示 CONNECTED 且 Chrome User Scripts 显示 ENABLED，说明全部装好，直接结束；如果只差 User Scripts，直接跳到第 6 步。如果 Chrome 没有运行，请我手动打开 Chrome 后再继续。
     1. 用 `let c = await cua.getApp("Google Chrome")` 读取界面结构，在我当前使用的 Chrome 窗口里点击地址栏（Address and search bar / 地址和搜索栏），粘贴 chrome://extensions 并按 Return。
     2. 如果「开发者模式（Developer mode）」开关没有打开，点击打开它。
     3. 点击「加载未打包的扩展程序（Load unpacked）」。在弹出的文件选择框里按 super+shift+g，粘贴下面的目录，按 Return，再点击「选择（Select）」：
        \(extensionDir)
     4. 如果列表里已经有另一个「1Act Browser Bridge」，不要删除它，报告给我。
-    5. 再次运行 `1act doctor`，确认 Chrome Extension 显示 CONNECTED，最后运行 `1act turn-ended`。
+    5. 再次运行 `1act doctor`，确认 Chrome Extension 显示 CONNECTED，并记下它的 id。
+    6. 在同一个 Chrome 标签页的地址栏粘贴 chrome://extensions/?id=<上一步的 id> 并按 Return，打开 1Act Browser Bridge 详情页；找到「Allow User Scripts / 允许用户脚本」开关，如果是关闭的就点击打开。
+    7. 运行 `1act doctor`，确认 Chrome User Scripts 显示 ENABLED，最后运行 `1act turn-ended`。
     """
 
     let pb = NSPasteboard.general

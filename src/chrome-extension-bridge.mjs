@@ -7,7 +7,11 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-export const DEFAULT_EXTENSION_DIR = path.resolve(__dirname, "../extension");
+// Source tree: <repo>/extension. Release app: the runtime lives in Contents/Resources/runtime and
+// the extension Chrome loads is Contents/Resources/extension.
+export const DEFAULT_EXTENSION_DIR = /\.app\/Contents\/Resources\/runtime\//.test(__dirname + "/")
+  ? path.resolve(__dirname, "../../extension")
+  : path.resolve(__dirname, "../extension");
 
 const WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 const HOT_RELOAD_EXTS = new Set([".js", ".json", ".css", ".html"]);

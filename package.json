@@ -12,9 +12,11 @@
     "demo": "node bin/1act.mjs demo",
     "test": "node --test tests/*.test.mjs && node tests/verify.mjs",
     "test:native": "node tests/native.mjs",
-    "test:ui": "node scripts/test-hud.mjs"
+    "test:ui": "node scripts/test-hud.mjs",
+    "release": "node scripts/release-mac.mjs"
   },
   "dependencies": {
     "playwright-core": "^1.50.0"
-  }
+  },
+  "license": "MIT"
 }
