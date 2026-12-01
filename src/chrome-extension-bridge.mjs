@@ -1,3 +1,5 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
+export const browserSession = new AsyncLocalStorage();
 import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
@@ -5,7 +7,11 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-export const DEFAULT_EXTENSION_DIR = path.resolve(__dirname, "../extension");
+// Source tree: <repo>/extension. Release app: the runtime lives in Contents/Resources/runtime and
+// the extension Chrome loads is Contents/Resources/extension.
+export const DEFAULT_EXTENSION_DIR = /\.app\/Contents\/Resources\/runtime\//.test(__dirname + "/")
+  ? path.resolve(__dirname, "../../extension")
+  : path.resolve(__dirname, "../extension");
 
 const WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 const HOT_RELOAD_EXTS = new Set([".js", ".json", ".css", ".html"]);
@@ -116,6 +122,27 @@ export class ChromeExtensionBridge {
     this.eventListeners = new Set();
     this.watcher = null;
     this._reloadDebounceTimer = null;
+    this._helloWaiters = new Set();
+    // Chrome suspends an idle MV3 service worker; after a daemon restart the extension only
+    // reconnects when its keepalive alarm fires (Chrome clamps alarms to >= 30 s). When the
+    // extension is known to be installed, calls wait this long for it instead of failing.
+    this.reconnectGraceMs = Number(process.env.ONEACT_EXT_RECONNECT_GRACE_MS ?? 35_000);
+    /** Set by the browser runtime: returns true when the extension is installed and enabled. */
+    this.expectsReconnect = () => false;
+  }
+
+  /** Resolves true once the extension says hello, false after `timeoutMs`. */
+  waitForConnection(timeoutMs) {
+    if (this.isConnected) return Promise.resolve(true);
+    return new Promise((resolve) => {
+      const waiter = (ok) => {
+        clearTimeout(timer);
+        this._helloWaiters.delete(waiter);
+        resolve(ok);
+      };
+      const timer = setTimeout(() => waiter(false), timeoutMs);
+      this._helloWaiters.add(waiter);
+    });
   }
 
   get isConnected() {
@@ -180,13 +207,28 @@ export class ChromeExtensionBridge {
 
   start() {
     if (this.server) return;
-    const server = http.createServer((_req, res) => {
+    const server = http.createServer(async (_req, res) => {
+      if (_req.url === '/user-scripts/setup') {
+        if (_req.method !== 'POST' || _req.headers.origin || _req.headers['content-type'] !== 'application/json') {
+          res.writeHead(403); res.end(); return;
+        }
+        try {
+          const result = await this.call('userScriptsOpenSettings');
+          res.writeHead(200, {'content-type':'application/json'});res.end(JSON.stringify(result));
+        } catch (error) { res.writeHead(503); res.end(JSON.stringify({error:error.message})); }
+        return;
+      }
+      let userScripts = null;
+      if (this.isConnected) {
+        try { userScripts = await this.call('userScriptsStatus', {}, {timeoutMs: 500}); } catch {}
+      }
       res.writeHead(200, { "content-type": "application/json" });
       res.end(
         JSON.stringify({
           ok: true,
           connected: this.isConnected,
           extension: this.extensionInfo,
+          userScripts,
           extensionDir: this.extensionDir,
           bridgeUrl: this.bridgeUrl,
         })
@@ -291,6 +333,10 @@ export class ChromeExtensionBridge {
     if (msg.event) {
       if (msg.event === "hello") {
         this.extensionInfo = msg.data || {};
+        for (const waiter of [...this._helloWaiters]) waiter(true);
+      }
+      if (['userscripts_available','userscripts_status'].includes(msg.event) && this.extensionInfo) {
+        this.extensionInfo.userScripts = msg.data;
       }
       for (const fn of this.eventListeners) {
         try {
@@ -313,7 +359,21 @@ export class ChromeExtensionBridge {
     }
   }
 
-  call(method, params = {}, { timeoutMs = 20_000 } = {}) {
+  async call(method, params = {}, options = {}) {
+    params = {sessionId: browserSession.getStore() || "default", turnIdleMinutes: Number(process.env.ONEACT_TURN_IDLE_MINUTES || 10), ...params};
+    if (!this.isConnected && this.reconnectGraceMs > 0) {
+      let expected = false;
+      try {
+        expected = Boolean(this.expectsReconnect());
+      } catch {
+        expected = false;
+      }
+      if (expected) await this.waitForConnection(this.reconnectGraceMs);
+    }
+    return this._callConnected(method, params, options);
+  }
+
+  _callConnected(method, params = {}, { timeoutMs = 20_000 } = {}) {
     if (!this.isConnected) {
       return Promise.reject(
         new Error(

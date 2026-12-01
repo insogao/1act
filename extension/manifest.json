@@ -12,14 +12,52 @@
   "permissions": [
     "alarms",
     "debugger",
+    "downloads",
     "scripting",
     "storage",
     "tabGroups",
     "tabs",
-    "webNavigation"
+    "webNavigation",
+    "userScripts"
   ],
   "host_permissions": [
     "<all_urls>"
+  ],
+  "content_scripts": [
+    {
+      "matches": [
+        "https://x.com/*",
+        "https://twitter.com/*",
+        "https://mobile.x.com/*"
+      ],
+      "js": [
+        "media/button-content.js",
+        "x-media-content.js"
+      ],
+      "run_at": "document_idle"
+    },
+    {
+      "matches": [
+        "https://www.tiktok.com/*",
+        "https://tiktok.com/*"
+      ],
+      "js": [
+        "media/button-content.js",
+        "tiktok-media-content.js"
+      ],
+      "run_at": "document_idle"
+    },
+    {
+      "matches": [
+        "http://*/*",
+        "https://*/*"
+      ],
+      "js": [
+        "skill-buttons.js"
+      ],
+      "run_at": "document_idle",
+      "all_frames": false
+    }
   ],
   "background": {
     "service_worker": "background.js",

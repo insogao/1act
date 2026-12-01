@@ -1,0 +1,258 @@
+[
+  {
+    "type": "photo",
+    "url": "https://x.com/NASA/status/2060452257406005586",
+    "checks": [
+      {
+        "filename": "NASA_2060452257406005586.jpg",
+        "status": 200,
+        "contentType": "image/jpeg"
+      }
+    ],
+    "items": [
+      {
+        "kind": "photo",
+        "filename": "NASA_2060452257406005586.jpg",
+        "fromQuote": false,
+        "sourcePostId": "2060452257406005586"
+      }
+    ]
+  },
+  {
+    "type": "multi-photo",
+    "url": "https://x.com/NASA/status/2040468080686424396",
+    "checks": [
+      {
+        "filename": "NASA_2040468080686424396_1.jpg",
+        "status": 200,
+        "contentType": "image/jpeg"
+      },
+      {
+        "filename": "NASA_2040468080686424396_2.jpg",
+        "status": 200,
+        "contentType": "image/jpeg"
+      }
+    ],
+    "items": [
+      {
+        "kind": "photo",
+        "filename": "NASA_2040468080686424396_1.jpg",
+        "fromQuote": false,
+        "sourcePostId": "2040468080686424396"
+      },
+      {
+        "kind": "photo",
+        "filename": "NASA_2040468080686424396_2.jpg",
+        "fromQuote": false,
+        "sourcePostId": "2040468080686424396"
+      }
+    ]
+  },
+  {
+    "type": "GIF",
+    "url": "https://twitter.com/giphz/status/657991469417025536",
+    "error": "X post 657991469417025536 is unavailable (tombstoned; removed, protected, or sensitive/age-restricted; the public embed endpoint does not distinguish these cases)."
+  },
+  {
+    "type": "mixed",
+    "url": "https://twitter.com/oshtru/status/1577855540407197696",
+    "checks": [
+      {
+        "filename": "oshtru_1577855540407197696_1.jpg",
+        "status": 200,
+        "contentType": "image/jpeg"
+      },
+      {
+        "filename": "oshtru_1577855540407197696_2.mp4",
+        "status": 200,
+        "contentType": "video/mp4"
+      }
+    ],
+    "items": [
+      {
+        "kind": "photo",
+        "filename": "oshtru_1577855540407197696_1.jpg",
+        "fromQuote": false,
+        "sourcePostId": "1577855540407197696"
+      },
+      {
+        "kind": "video",
+        "bitrate": 2176000,
+        "filename": "oshtru_1577855540407197696_2.mp4",
+        "fromQuote": false,
+        "sourcePostId": "1577855540407197696"
+      }
+    ]
+  },
+  {
+    "type": "quoted",
+    "url": "https://twitter.com/MesoMax919/status/1575560063510810624",
+    "checks": [
+      {
+        "filename": "MesoMax919_1575560063510810624.mp4",
+        "status": 200,
+        "contentType": "video/mp4"
+      }
+    ],
+    "items": [
+      {
+        "kind": "video",
+        "bitrate": 2176000,
+        "filename": "MesoMax919_1575560063510810624.mp4",
+        "fromQuote": false,
+        "sourcePostId": "1575560063510810624"
+      }
+    ]
+  },
+  {
+    "type": "video",
+    "url": "https://x.com/NASA/status/2125641758432284978",
+    "checks": [
+      {
+        "filename": "NASA_2125641758432284978.mp4",
+        "status": 200,
+        "contentType": "video/mp4"
+      }
+    ],
+    "items": [
+      {
+        "kind": "video",
+        "bitrate": 10368000,
+        "filename": "NASA_2125641758432284978.mp4",
+        "fromQuote": false,
+        "sourcePostId": "2125641758432284978"
+      }
+    ]
+  },
+  {
+    "type": "no-media",
+    "url": "https://twitter.com/jack/status/20",
+    "error": "Not an X post URL or id: https://twitter.com/jack/status/20"
+  },
+  {
+    "type": "unavailable",
+    "url": "https://x.com/NASA/status/9999999999999999999",
+    "error": "X embed endpoint returned HTTP 400 for post 9999999999999999999."
+  },
+  {
+    "type": "sensitive (yt-dlp fixture)",
+    "url": "https://twitter.com/Rizdraws/status/1575199173472927762",
+    "error": "X post 1575199173472927762 is unavailable (tombstoned; removed, protected, or sensitive/age-restricted; the public embed endpoint does not distinguish these cases)."
+  },
+  {
+    "type": "invalid",
+    "url": "https://example.org/NASA/status/2060452257406005586",
+    "error": "Not an X post URL or id: https://example.org/NASA/status/2060452257406005586"
+  },
+  {
+    "type": "GIF",
+    "url": "https://x.com/i/web/status/1932187590955823235",
+    "checks": [
+      {
+        "filename": "kirawontmiss_1932187590955823235.mp4",
+        "status": 200,
+        "contentType": "video/mp4"
+      }
+    ],
+    "items": [
+      {
+        "kind": "animated_gif",
+        "bitrate": 0,
+        "filename": "kirawontmiss_1932187590955823235.mp4",
+        "fromQuote": false,
+        "sourcePostId": "1932187590955823235"
+      }
+    ]
+  },
+  {
+    "type": "quote",
+    "url": "https://x.com/i/web/status/1507146276416098307",
+    "error": "X post 1507146276416098307 has no downloadable media in its public embed data (including its quote)."
+  },
+  {
+    "type": "four-photo candidate",
+    "url": "https://x.com/i/web/status/1464100253297168403",
+    "checks": [
+      {
+        "filename": "nice_two_1464100253297168403_1.jpg",
+        "status": 200,
+        "contentType": "image/jpeg"
+      },
+      {
+        "filename": "nice_two_1464100253297168403_2.jpg",
+        "status": 200,
+        "contentType": "image/jpeg"
+      },
+      {
+        "filename": "nice_two_1464100253297168403_3.jpg",
+        "status": 200,
+        "contentType": "image/jpeg"
+      },
+      {
+        "filename": "nice_two_1464100253297168403_4.jpg",
+        "status": 200,
+        "contentType": "image/jpeg"
+      }
+    ],
+    "items": [
+      {
+        "kind": "photo",
+        "filename": "nice_two_1464100253297168403_1.jpg",
+        "fromQuote": false,
+        "sourcePostId": "1464100253297168403"
+      },
+      {
+        "kind": "photo",
+        "filename": "nice_two_1464100253297168403_2.jpg",
+        "fromQuote": false,
+        "sourcePostId": "1464100253297168403"
+      },
+      {
+        "kind": "photo",
+        "filename": "nice_two_1464100253297168403_3.jpg",
+        "fromQuote": false,
+        "sourcePostId": "1464100253297168403"
+      },
+      {
+        "kind": "photo",
+        "filename": "nice_two_1464100253297168403_4.jpg",
+        "fromQuote": false,
+        "sourcePostId": "1464100253297168403"
+      }
+    ]
+  },
+  {
+    "type": "no-media",
+    "url": "https://x.com/i/web/status/1324595039742222337",
+    "error": "X post 1324595039742222337 has no downloadable media in its public embed data (including its quote)."
+  },
+  {
+    "type": "deleted",
+    "url": "https://x.com/i/web/status/83659275024601088",
+    "error": "X post 83659275024601088 is unavailable (tombstoned; removed, protected, or sensitive/age-restricted; the public embed endpoint does not distinguish these cases)."
+  },
+  {
+    "type": "quote candidate",
+    "url": "https://x.com/edent/status/1560621791470448642",
+    "error": "X post 1560621791470448642 has no downloadable media in its public embed data (including its quote)."
+  },
+  {
+    "type": "quote media",
+    "url": "https://x.com/StarfieldGame/status/1546865270710566918",
+    "checks": [
+      {
+        "filename": "NASA_1546865270710566918_quote_1546621144358391808.jpg",
+        "status": 200,
+        "contentType": "image/jpeg"
+      }
+    ],
+    "items": [
+      {
+        "kind": "photo",
+        "filename": "NASA_1546865270710566918_quote_1546621144358391808.jpg",
+        "fromQuote": true,
+        "sourcePostId": "1546621144358391808"
+      }
+    ]
+  }
+]

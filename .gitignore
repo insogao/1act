@@ -8,3 +8,4 @@ docs/investigations/private/
 .env
 .env.*
 !.env.example
+dist/

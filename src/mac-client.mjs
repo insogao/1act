@@ -5,23 +5,33 @@ import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
 import { callerProcessChain } from "./presentation-host.mjs";
+import { browserSession } from "./chrome-extension-bridge.mjs";
 import { fileURLToPath } from "node:url";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 export const REPO_APP_DIR = path.resolve(__dirname, "../native/mac/1Act.app");
 export const INSTALLED_APP_DIR = path.join(os.homedir(), ".1act", "1Act.app");
 
+// Release builds run this code from inside the app (1Act.app/Contents/Resources/runtime/src):
+// that app is the one to talk to.
+export const BUNDLED_APP_DIR = (() => {
+  const m = __dirname.match(/^(.*?\.app)\/Contents\/Resources\/runtime\//);
+  return m ? m[1] : null;
+})();
+
 function appBinaryPath(appDir) {
   return path.join(appDir, "Contents", "MacOS", "1Act");
 }
 
 export function resolveMacAppBundle() {
+  if (BUNDLED_APP_DIR && fs.existsSync(appBinaryPath(BUNDLED_APP_DIR))) return BUNDLED_APP_DIR;
   if (fs.existsSync(appBinaryPath(INSTALLED_APP_DIR))) return INSTALLED_APP_DIR;
   if (fs.existsSync(appBinaryPath(REPO_APP_DIR))) return REPO_APP_DIR;
   return INSTALLED_APP_DIR;
 }
 
 export function ensureInstalledAppBundle() {
+  if (BUNDLED_APP_DIR && fs.existsSync(appBinaryPath(BUNDLED_APP_DIR))) return BUNDLED_APP_DIR;
   if (fs.existsSync(appBinaryPath(INSTALLED_APP_DIR))) {
     return INSTALLED_APP_DIR;
   }
@@ -37,6 +47,7 @@ export function ensureInstalledAppBundle() {
 }
 
 export function resolveMacBinary() {
+  if (BUNDLED_APP_DIR && fs.existsSync(appBinaryPath(BUNDLED_APP_DIR))) return appBinaryPath(BUNDLED_APP_DIR);
   const installedBin = appBinaryPath(INSTALLED_APP_DIR);
   if (fs.existsSync(installedBin)) return installedBin;
   const repoBin = appBinaryPath(REPO_APP_DIR);
@@ -362,7 +373,9 @@ export class MacComputerUseClient {
 
   async request(method, params = {}, { timeoutMs = 30_000 } = {}) {
     await this.ensureConnected();
-    return this._writeRawRequest(method, params, timeoutMs);
+    // Tag the calling agent's session so the native side can scope per-agent state (app cards).
+    const session = browserSession.getStore();
+    return this._writeRawRequest(method, session ? { ...params, _session: session } : params, timeoutMs);
   }
 
   // MARK: Native Permission Onboarding Wizard
@@ -391,6 +404,12 @@ export class MacComputerUseClient {
     ).catch(() => {});
   }
 
+  /** Live frame for an existing card; never reorders or reopens cards. */
+  async pipFrame({ presentationId, base64 } = {}) {
+    if (!this.hudEnabled || !presentationId || !base64) return;
+    await this.request("pip_frame", { presentationId, base64 }, { timeoutMs: 2000 }).catch(() => {});
+  }
+
   async pipCursor({ presentationId, nx, ny, click = false } = {}) {
     if (!this.hudEnabled) return;
     await this.request(
@@ -402,13 +421,13 @@ export class MacComputerUseClient {
 
   async pipRemove(presentationId) {
     if (!this.hudEnabled || !presentationId) return;
-    if (!this.isConnected) return;
+    if (!(await this._connectIfRunning())) return;
     await this.request("pip_remove", { presentationId }, { timeoutMs: 2000 }).catch(() => {});
   }
 
   async pipComplete(presentationId) {
     if (!this.hudEnabled || !presentationId) return;
-    if (!this.isConnected) return;
+    if (!(await this._connectIfRunning())) return;
     await this.request("pip_complete", { presentationId }, { timeoutMs: 2000 }).catch(() => {});
   }
 
@@ -438,8 +457,29 @@ export class MacComputerUseClient {
     await this.request("pip_toggle_size", {}, { timeoutMs: 2000 }).catch(() => {});
   }
 
+  /// Connect to an already-running native service without launching one. Lifecycle signals
+  /// (turn end, completion) must reach a running service even right after a daemon restart, but
+  /// must not start 1Act just to clean up previews that cannot exist.
+  async _connectIfRunning() {
+    if (this.isConnected) return true;
+    if (this.useStdio) return false;
+    if (!fs.existsSync(this.socketPath)) return false;
+    try {
+      const probe = await tryConnectSocket(this.socketPath, 500);
+      probe.destroy();
+    } catch {
+      return false;
+    }
+    try {
+      await this.ensureConnected();
+      return this.isConnected;
+    } catch {
+      return false;
+    }
+  }
+
   async turnEnded({ status = "completed" } = {}) {
-    if (!this.isConnected) return;
+    if (!(await this._connectIfRunning())) return;
     await this.request("turn_ended", { status }, { timeoutMs: 3000 }).catch(() => {});
   }
 

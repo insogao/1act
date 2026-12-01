@@ -45,6 +45,9 @@
 | E11 | 普通 level 被 floating flag 覆盖 | [window-layer-counterexample.json](evidence/window-layer-counterexample.json)；实际 layer=3，修复及回归先失败后通过 |
 | E12 | 真实 PNG 与宿主预览状态 | [real-browser-screenshot.json](evidence/real-browser-screenshot.json)、`1act-preview-*.json`、`1act-preview-*.png` |
 | E13 | 项目 Skill 的前后检索验证 | 旧 Pattern D 指示 foreground 重试；新版只读应用情境拒绝该行为，见下方记录 |
+| E14 | 用户录制的 Codex 操作系统设置视频（2026-11-29 01:09，86 秒） | 用户桌面原文件，仅本机、未入库；抽帧只在 `/tmp` 查看 |
+| E15 | ScreenCaptureKit 单窗口录制触发系统紫色共享标志的对照实验 | 见下方“窗口上的紫色小电脑标志”；脚本与截图只在 `/tmp`，未入库 |
+| E16 | 原生服务第二轮符号检索：SkyPermissions、Appshot、RemoteHostedPIP | 对 E06 同一二进制检索，见下方“原生服务的其他视觉组件” |
 
 `private/` 中包含用户桌面内容，不应直接提交或公开。仓库中的证据摘要只记录必要技术事实，不包含安装包源码、凭证或完整桌面内容。临时文件 `/tmp/1act-codex-asar-index.json`、`/tmp/1act-codex-native-symbols.txt` 和 `/tmp/1act-codewhale-reference` 是本机辅助索引，不应作为跨机器唯一证据。
 
@@ -84,6 +87,51 @@ E06 中实际检索到以下符号或签名中的名称：
 用户描述的放大操作包含两部分：定位/展示目标窗口，以及围绕目标窗口的视觉提示。原生符号中有 Fog/Cursor/Focus 等组件，但**尚未证实用户所指光圈具体由哪个组件绘制、是否有独立承载表面，以及何时真正改变窗口顺序**。
 
 下一位 agent 应先追踪预览的 focus-presentation 动作，再检查相关 renderer/native addon 的窗口与视觉回调。不要直接把任意蓝色边框或 `app.activate` 当成已经复现该效果。
+
+> 2026-11-29 更正：用户随后确认，之前描述的“设置窗口外的光圈”是记忆偏差，实际看到的是窗口左上角的紫色小电脑标志（E14）。该标志由 macOS 绘制，不是 Codex 的效果，见下一节。上面的旧描述保留为调查历史。
+
+### 窗口上的紫色小电脑标志（已验证：系统行为）
+
+E14 中，Codex 操作系统设置期间，设置窗口的红黄绿按钮位置被一个紫色胶囊（显示器加人形图标）盖住，下方还有一个灰色同款小标签；菜单栏同时出现同样的紫色图标。
+
+E15 对照实验（macOS 26.0.1 build 25A362）：一个与 Codex 无关的最小 Swift 程序用 `SCContentFilter(desktopIndependentWindow:)` 对系统设置主窗口开启 `SCStream`，持续 4 秒，收到 178 帧；在开流前、开流中和停止后各截一次全屏。
+
+| 时刻 | 窗口左上角 | 菜单栏 |
+| --- | --- | --- |
+| 开流前 | 正常红黄绿按钮 | 无紫色图标 |
+| 开流中 | 紫色胶囊加灰色小标签，与 E14 一致 | 紫色图标出现 |
+| 停止后 | 恢复红黄绿按钮 | 紫色图标消失 |
+
+结论（置信度高）：该标志是 macOS 对“窗口正在被 ScreenCaptureKit 录制”的系统提示。Codex 持续录制目标窗口以生成实时缩略图，因此触发。1Act 的预览同样使用单窗口 `SCStream`，录制期间会自动出现该标志，不需要也不应该自行绘制。单帧 `SCScreenshotManager` 截图是否也会短暂触发，本次未单独测量。
+
+E14 还能看到：缩略图卡片嵌在 Codex 聊天内容中，任务结束后显示应用图标加绿色勾选；录屏中段系统设置成为前台应用，但不能从视频判断这是用户点击、Focus 动作还是 Codex 主动激活，不应据此推断 Codex 的激活策略。录屏中出现的桌宠与本调查无关。
+
+### 原生服务的其他视觉组件（E16，仅符号证据）
+
+对 E06 同一二进制（SHA256 `4e7ccc89…a6a5427`，`CFBundleShortVersionString=26.1119.1002056`）补充检索 `SkyPermissions`、`Appshot`、`RemoteHostedPIP`。只有类型、属性和字符串名，没有方法体；以下为推断，置信度中等。
+
+- `SkyPermissions.SystemSettingsAccessoryTransitionOverlayReplicantWindow`：权限引导时，用系统设置窗口截图做的“复制品”窗口，带 `strokeLayer`、key/ambient/destination 三层阴影与遮罩、模糊交叉淡入（`maxBlurRadius`）。随后显示 `SystemSettingsAccessoryWindow`、`ArrowWindow` 与 `DraggableApplicationView`，引导用户把 App 拖进隐私列表。这是权限流程，和日常 Computer Use 无关。
+- `Appshot.AppshotCaptureTransition`：从 + 菜单附加窗口截图或同时按两个 Command 键时，用覆盖窗口播放快门、阴影和弹簧“飞入聊天”动画，带 `Appshot.wav`。
+- `RemoteHostedPIPContentProducer` 有 `contextID`、`rootLayer`、`createFence`/`setFence`：推断预览是跨进程共享的 Core Animation 图层，由 Codex 窗口按 context ID 嵌入显示，画面来自 `RemoteHostedPIPWindowRenderer` 的窗口录制与单独光标录制。这解释了预览随 Codex 被遮挡的行为，但具体托管 API 未从符号直接确认。
+
+复现命令：
+
+```bash
+nm -a "$HOME/.codex/computer-use/Codex Computer Use.app/Contents/MacOS/SkyComputerUseService" 2>/dev/null \
+  | xcrun swift-demangle > /tmp/1act-native-symbols.txt
+rg 'SkyPermissions\.SystemSettings|Appshot\.|RemoteHostedPIPContentProducer' /tmp/1act-native-symbols.txt
+```
+
+### 1Act 权限引导（独立实现，工作树未提交）
+
+`native/mac/Sources/SystemSettingsGuide.swift` 只在首页向导点「去授权」时运行：向导卡片截图以弹簧、模糊交叉淡入和描边光圈飞到系统设置窗口，淡出露出真窗口，再在窗口右侧贴一个可拖动 1Act 的小窗；授权完成、窗口关闭或向导关闭时消失。预览命令：`open -n -g --env ONEACT_GUIDE_TIME_SCALE=4 --env ONEACT_GUIDE_LOG=1 native/mac/1Act.app --args --socket <隔离 socket> --no-hud --preview-settings-guide accessibility`。
+
+实测中修过的两个对齐错误（反证保留）：
+
+1. 系统设置已停在别的页面时，打开隐私页后窗口会再次调整；旧逻辑 140 ms 内两次读到相同外框就开始，落点用的是旧尺寸。现改为打开后至少等 0.45 秒且外框连续约 0.4 秒不变，过渡期间每 40 ms 重读外框。
+2. macOS 26 上对系统设置的单窗口 `SCScreenshotManager` 截图，是整窗按比例缩小后放在透明边框里（不透明区宽高比 1.156，窗口 1.157）。先误判为“窗口有透明外边距”并把落点往里缩，结果落点变小、小窗压住窗口；现改为裁到不透明区后铺满完整外框。
+
+结果（2026-11-29，系统设置外框 CG `[160,140,723,625]`）：落点 Cocoa `[160,191,723,625]` 与窗口一致，淡出无重影；小窗 `[895,624,250,128]`，位于窗口右边外 12 pt。窗口右侧放不下时改放左侧，仍放不下则放在窗口内侧右边缘。截帧只在 `/tmp`，未入库。未验证：把 1Act 实际拖入隐私列表（会改动 TCC）、未授予录屏时的落点外观、多显示器。
 
 ## 实验记录与反证
 
@@ -137,7 +185,7 @@ E06 中实际检索到以下符号或签名中的名称：
 | O01 | 真实 PNG 已验证 | 新 daemon + 项目自己的扩展取得完整 AX 与 199482 字节有效 PNG，见 E12。原始超时未抓取线上的帧边界，缺少该次失败的完整 wire-level 归因 |
 | O02 | 已接入并实测可见 | CLI/MCP 沿调用方进程祖先识别 GUI app；本次链路 1305→1290→1235，宿主为 ChatGPT。`pip_state` 确认 external-following、visible=true；无可识别 GUI 时仍需显式注册。多聊天精确归属见 O07 |
 | O03 | 已修复并实测 | 完成调用 `pipComplete`，保留最后画面、Chrome 图标与绿色勾选；取消移除。截图和状态显示 completed=true，之后观察到 presentations=[]、visible=false，见 E12。最终完成态截图已验证应用图标保持正常亮度 |
-| O04 | 预览 focus 与光效未对齐 | 继续追踪 E05/E06 的 focus-presentation、窗口 ownership 和视觉层；用户点击前不得主动激活目标 |
+| O04 | 光效部分已关闭；focus 未对齐 | 用户所见紫色标志经 E15 证实为 macOS 录制提示，不需复刻。权限引导复制品与 Appshot 动画见 E16。预览 focus-presentation 与窗口 ownership 仍待追踪；用户点击前不得主动激活目标 |
 | O05 | 当前测试无法证明逐帧零闪现 | 在受控环境补事件/视频观察；不要把 8 ms 采样写成“绝对没有一帧闪现” |
 | O06 | 首次录屏二次授权未重走 | 当前机器已授权，设置预热路径已实现；需在专用新账户/机器由人确认系统授权，不应自动重置用户 TCC |
 | O07 | 多 AI/聊天隔离不足 | 浏览器调用多处使用默认 session；REPL、隐藏状态和卡片生命周期还不能直接宣称为原生聊天级隔离 |
@@ -213,3 +261,231 @@ node bin/1act.mjs doctor
 ## 给后续 agent 的补充规则
 
 新增结论应附证据编号、观察版本、复现命令、预期与实际结果，并说明是否使用过原生 Codex 的目标绑定。推翻旧结论时保留旧实验和反证，注明替代关系；不要悄悄把失败记录改成成功。修复后将对应 O 编号更新为“已验证”，附新证据文件和提交 SHA。提交前检查 `private/`、用户截图、私有安装包原文及任何凭证均未被暂存。
+
+## 2026年11月29日：真实应用实测（1Act CLI，未经 Codex 原生 CUA）
+
+运行时：`node bin/1act.mjs` → Node 守护进程 → 1Act 原生服务（Developer ID 签名、`~/.1act/1Act.app`）。用户全程肉眼观察。
+
+### 系统设置（只读）
+
+后台完成：读取 AX → 侧栏滚动 → 点击 Keyboard → 点击 Input Sources「Edit…」打开 sheet → 读到 ABC、拼音–简体、搜狗拼音 → 点击 Done 关闭 → 单窗口截图。`tests/fixtures/DesktopGuard.swift` 独立守卫 8481 个有效样本、0 缺失、无覆盖宿主报告；用户确认目标未到前台，缩放等预览交互正常。截图左上角的紫色胶囊和灰色小标志属于系统录制提示（见 E15），Codex 缩略图中同样有灰色小标志，用户决定保持现状。
+
+反证：本轮自写的“前台应用记录器”使用命令行进程内的 `NSWorkspace.frontmostApplication`，后来在 Chrome 实测中漏记了 Chrome 已成为前台应用（截图菜单栏为 Chrome）。因此该记录器在系统设置测试中的“前台始终为 T3 Code”不作为证据；已改为直接读取 `CGWindowListCopyWindowInfo` 最上层普通窗口的所有者。
+
+### Chrome 扩展：移除后从零安装
+
+| 步骤 | 结果 |
+| --- | --- |
+| `open -g -a "Google Chrome" chrome://extensions` | **Chrome 到了前台**（用户观察）。这是 shell `open`，不是 1Act 输入。不得在提示词或流程中用 `open` 打开网址 |
+| 点击扩展卡片 Remove | 确认框锚定在工具栏图标，弹出时 Chrome 自行成为前台（截图菜单栏为 Chrome）。属于 Chrome 行为；安装流程不需要移除 |
+| 点击确认框 Remove | 首次被 1Act 拒绝：“Could not identify the exact background input window”。该确认框在 AX 中是独立窗口，但没有对应的 WindowServer 窗口。已改为：精确匹配失败时，路由到同进程唯一完整包含它的可见窗口；不唯一仍拒绝。最终由用户手动移除 |
+| 后台点击 Load unpacked → super+shift+g → 粘贴 `.app` 内扩展目录 → Return → Select | 全部后台完成；窗口层级记录最上层始终是 T3 Code 或 1Act 预览；`doctor` 显示 CONNECTED，新 ID `gglfeodpdlmgnjldnbccgbmakmpkmacf` |
+| 后台点击地址栏、粘贴 `chrome://extensions`、Return | 导航成功，最上层窗口未变 |
+
+同轮修复（工作树，未提交）：
+- `doctor` 只认开发目录，从 `.app` 加载的扩展被误报 NOT INSTALLED；现同时接受 `~/.1act/1Act.app/Contents/Resources/extension`。
+- 构建生成 `~/.1act/bin/1act`；向导 AI 安装提示词改为使用该绝对路径、先检查是否已连接、用地址栏导航而非 `open`、写明文件选择框步骤、禁止删除已有扩展。
+- 预览完成状态：守护进程重启后首个 `turn_ended` 因“未连接即返回”被静默丢弃，预览一直不消失。现改为连接已运行的原生服务后再发送（不为此启动服务）；另加兜底，app 预览 45 秒无新操作自动打勾；打勾后约 6 秒消失（原 30 秒）。可用 `ONEACT_PIP_IDLE_COMPLETE_SECONDS`、`ONEACT_PIP_COMPLETION_LINGER_SECONDS` 调整。
+
+待独立复核：用新提示词由另一个 AI 从零执行完整安装；Chrome 未运行时的启动行为；扩展守护进程重启后约 24 秒才经 keepalive 闹钟重连；中文界面 Chrome 的控件名称。
+
+### 依据 Codex CUA 对比结果的修改（2026-11-29，工作树未提交）
+
+Codex 在 `test-results/cua-compare/` 的两阶段记录显示：两边都以 AX 结构化文本操作，未用截图定位。差异：Codex CUA 输出控件的 `AXIdentifier`（如 `OKButton`、`CancelButton`、`PathTextField`），并在文件选择框打开时只返回该 sheet；1Act 当时不输出 identifier，并把 sheet 与整棵 Chrome 页面树一起返回。同次记录中 Codex CUA 跳转 `/tmp` 未生效，1Act 生效（各一次样本）。
+
+修改：
+- AX 每行追加 `id="…"`（跳过 AppKit 自动生成的 `_NS:` 前缀，长度 ≤ 60）。
+- 首个窗口存在 sheet/dialog 时，只输出最内层的模态内容，并标注 `(modal: …)`；无模态时保持原有多窗口输出（原生回归依赖第二窗口滚动）。
+- 浏览器调用在扩展未连接、但 Chrome 配置显示已安装并启用时，最多等待 35 秒重连（`ONEACT_EXT_RECONNECT_GRACE_MS`）；未安装仍立即失败。
+
+验证：Chrome 文件选择框打开时输出约 90 行，首行 `sheet "open" id="open-panel"`，按 `id="CancelButton"` 定位点击后关闭；窗口层级记录最上层始终为 T3 Code 或 1Act 预览。单元测试 6/6 通过。**等待重连的路径未被实际触发**：本次扩展在守护进程重启后立即重连，`listTabs` 在未连接时也不调用扩展。需在扩展已被 Chrome 挂起（守护进程停止 30 秒以上）后，用 `createBrowserTab` 复测。
+
+## Codex CUA 与 1Act 数据层对比（第二轮，2026-11-29）
+
+范围：针对上一节三项实现的复测（AX 标识符、模态裁剪、Chrome 扩展重连等待），并补齐同一系统文件选择器上的截图比较。没有修改代码或扩展。记录及临时证据位于被 Git 忽略的 `test-results/cua-compare/`。
+
+### 已验证观察
+
+| 项目 | 结论 | 证据 | 置信度 |
+|---|---|---|---|
+| 文件选择器截图接口 | Codex CUA 的 `getAXStateAndScreenshot` 返回 AX 文本与一张 JPEG 图片；解析工具实际返回的 JPEG 字节头为 2940×896、148125 字节。画面只含文件选择器区域。1Act 单独调用 `c.getScreenshot()`，CLI 返回 PNG 保存路径；该 PNG 为 2940×1844、约 588260 字节，画面含完整 Chrome 窗口与文件选择器。两者都不是 `screencapture` 代替。 | CUA 工具响应（2026-11-29）；`test-results/cua-compare/1act/chooser-monitored.png`；`test-results/cua-compare/raw/1act-chooser-monitored.txt` | 高（格式/尺寸）；中（单窗裁切/可视内容） |
+| 系统录制标志/阴影 | 1Act PNG 左上角可见紫色系统录制标志；Codex CUA 的文件选择器图片范围未显示该标志。1Act 图外沿为黑色区域，无法仅据此区分透明画布、裁切和阴影；是否有窗口阴影未验证。 | 同上图片及本轮 CUA 图片工具响应 | 中（标志）；未验证（阴影） |
+| 截图是否自动附带 | CUA 在 `getAXStateAndScreenshot` 一次调用中同时返回状态和图片；本轮一次调用即附图。1Act 的 `getScreenshot()` 是单独调用并输出保存路径。 | CUA 工具响应；1Act CLI 回显 `[Image emitted: … .png]` | 高 |
+| AX 控件数量、索引和 ID | Codex CUA 原始文件 2501 字符、68 行、67 个带 0–66 序号的树节点；`ID:` 只出现在 sheet/header（`open-panel`）和特定元素（如 `ColumnView`、`CancelButton`），不是每行都有标识符字段。1Act 原文 5500 字符、91 行；采用 `[n]` 索引格式但不像 Codex 用 `0 …` 为所有节点编号，12 个 `id="…"` 字段，包括自动排除 `_NS:` 后的 identifier。数量按简单文本序号统计，非语义节点数。 | `test-results/cua-compare/raw/codex-cua-chooser.txt`；`test-results/cua-compare/raw/1act-chooser-monitored.txt` | 高（字符/行/编号形式）；中（控件数定义） |
+| AX 模态边界 | Codex CUA 输出文件选择器 sheet（含 Chrome 菜单栏文字 `Chrome`），没有 underlying Chrome 网页树。1Act 以 `sheet … (modal: only this is shown; …)` 开头，只返回最内层 chooser；按文本统计此 AX 为 12 个 identifier。 | 同上 AX 原文 | 高 |
+| ID 一致性 | 两边都能识别 `open-panel`、`CancelButton`、`OKButton`。1Act 的 Go To sheet 为 `GoToWindow`，文本框为 `PathTextField`；Codex 第一次 Go To 观察也返回这些 AppKit identifier。名称一致。Codex CUA 不会在每一行都写 `id="…"`；它只显示部分 ID。 | 本轮 1Act AX 原文；上一轮 Codex CUA 工具对话记录；`test-results/cua-compare/raw/1act-goto-monitored.txt` | 中（跨轮 Codex 比较） |
+| Go To 小窗模态裁剪 | 1Act Cmd+Shift+G 后仅返回 `GoToWindow` modal，14 行/731 字符，包含 `PathTextField`，不含 chooser/Chrome 页面树。跳转 `/tmp` 后 `Where: value="tmp"`，再按 ID 对应的当前 AX 序号点击 Cancel，选择框关闭。 | `test-results/cua-compare/raw/1act-goto-monitored.txt`、`1act-after-goto-monitored.txt`、`1act-chooser-monitored.txt` | 高 |
+| 前台行为 | 1Act 日志只记录 `1Act`（pid 3738）；没有 Google Chrome。Codex 日志多次出现 `Google Chrome`（pid 935），因此本轮 Codex CUA 确实切到前台。采样记录中 Chrome 分别于 02:21:13、02:21:34、02:21:39 出现；和具体工具调用的精确对应未由 20ms 日志直接提供，不能判定是哪次截图或读取触发。按仓库规则将此记为前台侵入，停止了后续 UI 测试。 | `test-results/cua-compare/1act/frontlog2.log`；`test-results/cua-compare/codex-cua/frontlog2.log` | 高（出现 Chrome）；低（逐动作归因） |
+| 预览/光标动画 | 本轮前台日志只记录所有者变化，不记录动画；无法证实或排除光标动画。图像中 1Act 的紫色标志可见，是否由本次单帧截图启动录制而来需独立对照。 | 前台日志和 1Act 截图 | 未验证 |
+| 扩展重连宽限 | 本轮因 Codex 前台侵入而按仓库规则停止；未运行 `1act stop`、40 秒等待或 `createBrowserTab`，因此扩展是否在 35 秒内重连、成功/失败与耗时均未验证。 | Codex 前台日志；无重连测试日志 | 未验证 |
+
+### 原始文本摘录
+
+**Codex CUA：**
+
+```text
+Window: "Open", App: Google Chrome.
+0 sheet Description: open, ID: open-panel, Secondary Actions: Raise
+1 split group
+2 scroll area Secondary Actions: Scroll Up, Scroll Down
+3 outline sidebar
+4 row (selectable) Description: clock, Value: Recents
+...
+31 browser Description: column view, ID: ColumnView
+...
+50 pop-up button Where:, Value: extension, ID: where popup
+51 search text field Search
+...
+54 button Cancel, ID: CancelButton
+55 button Select, ID: OKButton
+56 menu bar
+57 Chrome
+...
+66 Help
+```
+
+**1Act：**
+
+```text
+App: Google Chrome (com.google.Chrome) [pid=935]
+Window 1: "Extensions - Google Chrome – <Chrome 用户>" [0, 258, 1470, 922] (main)
+  sheet "open" id="open-panel" (modal: only this is shown; the window behind it is blocked until it closes)
+        outline "sidebar"
+          [1] row [actions: ShowDefaultUI, ShowAlternateUI]
+...
+      [75] popUpButton "Where:" value="extension" id="where popup" [actions: ShowMenu]
+...
+      [79] button "Cancel" id="CancelButton"
+      [80] button "Select" id="OKButton"
+```
+
+一方在顶层 sheet 行提供 `ID:`，另一方以 `id="…"` 后缀出现在各相关 AX 行；两种序号都可用于按索引输入，但 identifier 字段便于跨语言名称稳定定位。模态裁剪后，1Act AX 字符量仍比 Codex 多约一倍，主要因为它为 chooser 列表项逐行输出 role、状态和 actions；Codex 本轮 CUA 树较稀疏，许多列视图滚动区域只作为容器出现。此差异可能影响模型在定位文件/路径细节时可用信息，但本次只验证了目录跳转与 Cancel，不能推断所有复杂文件选择任务的判断质量。
+
+### 运行时分工与操作记录
+
+- **1Act**：`doctor`、Chrome 地址栏导航、Load unpacked、AX/screenshot、Cmd+Shift+G、`/tmp` 跳转、按 `id="CancelButton"` 解析到当次序号并取消，均由 `~/.1act/bin/1act` 执行。最后运行 `turn-ended`。无扩展修改。
+- **Codex CUA**：读取 Chrome、打开 Load unpacked、`getAXStateAndScreenshot`、单独 `getScreenshot`、Cmd+Shift+G、回车跳转和 Cancel，均由内置 `mcp__cua_repl` 执行。无扩展修改。
+- 两阶段串行；没有同时调用两个 UI 运行时。没有使用 shell `open`。
+- 当前不可继续做 UI 操作，除非另行复测；Codex CUA 日志已记录 Chrome 前台侵入。
+
+### 第二轮运行时调用记录与中止边界
+
+Codex CUA 阶段：开始监控后读取 Chrome（工具返回约 0.28 秒）；打开文件面板并取得完整 AX（与截图同一调用，约 1.45 秒）；另行调用 `getScreenshot()`（约 0.12 秒）；Cmd+Shift+G（约 0.66 秒）；Return（约 0.96 秒）；Cancel（约 0.75 秒）。每个 UI 动作/观察均由 Codex CUA 执行。`frontlog2` 记录 Chrome 前台发生在 02:21:13、02:21:34、02:21:39，分别落在打开面板和后续截图/Go To 操作附近；轮询时间戳只能定位到这些步骤区间，不能唯一判定是哪一条 API 调用导致。随后立刻停止继续 UI 测试。
+
+1Act 阶段：先前台记录器启动命令一次未保持运行（空日志），没有将那次操作作为监控证据；重新启动为可控进程会话后重做。1Act 单独截图调用约 0.38 秒；打开 chooser + AX + 图像约 1.30 秒；Cmd+Shift+G AX 约 0.66 秒；Return 跳转约 0.96 秒；Cancel + AX 约 0.75 秒；最后 `turn-ended` 成功。按 `id="CancelButton"` 找到当前编号 75 并点击。监控文件只记录了 1Act PID 3738，未记录 Chrome。
+
+因 Codex CUA 阶段观察到 Google Chrome 前台，依据仓库规则，不再执行用户要求的 `1act stop` / 40 秒挂起 / `createBrowserTab` 扩展重连实验；该项状态是**未验证**，而非失败或通过。
+
+### 预览单击把 Chrome 提到前面（2026-11-29 第二轮对比期间，用户发现）
+
+现象：Codex 第二轮测试中，带文件选择框的 Chrome 窗口出现在 ChatGPT/Codex 窗口之上（用户截图）。`test-results/cua-compare/codex-cua/frontlog2.log` 记录 02:21:13、02:21:34、02:21:39 三次最上层窗口变为 Google Chrome，每次随后回到 ChatGPT；`1act/frontlog2.log` 未记录 Chrome。
+
+1Act 中唯一会提升其他应用窗口的路径是预览卡片的 Focus（`MacEngine.focusPresentation`：AXRaise + activate）。原设计单击前排卡片即触发 Focus。1Act 预览是跟随宿主的外部浮窗，默认位于宿主右下角，常与宿主输入框/发送按钮重叠（此前截图可见覆盖 T3 Code 右侧输入框），用户在宿主内的点击容易落在预览上，从而在任务中途把目标窗口提到前面。Codex 的预览嵌在聊天内容中，不与输入框重叠。
+
+修改：单击前排卡片不再触发 Focus，只有悬停后的 Focus 按钮才会显示目标窗口；点击后排卡片仍为提到前排。已编译安装，需重启 1Act 原生服务生效。该归因基于代码路径与时间对应，当时未记录 `pip_focus` 事件，置信度中等；修复后应在同样场景复测。后续可考虑把默认位置避开宿主底部输入区。
+
+### 第二轮之后的修改与归因更正（2026-11-29，工作树未提交）
+
+归因更正：第二轮报告显示 Chrome 三次到达最上层（02:21:13/34/39）都在 Codex CUA 阶段；1Act 阶段 02:20:35 左右 `turn-ended`，按新逻辑预览约 6 秒后消失，Codex 阶段开始（02:20:56）时屏幕上应已无 1Act 预览。因此上一节“预览单击把 Chrome 提到前面”对这次事件的归因证据不足；更可能由 Codex CUA 阶段自身引起，未逐动作确认。单击预览不再 Focus 的修改作为防误触改进保留。
+
+AX 降噪（对应第二轮“1Act 字符量约为 Codex 两倍”）：
+- `focused` 只标记应用当前唯一的焦点元素（`kAXFocusedUIElementAttribute` + `CFEqual`）。此前直接读取每个元素的 `AXFocused`，列表单元格在列表获得焦点时普遍为 true；系统设置同类页面中 `focused` 标记从 44 个降为 1 个。
+- 无文本、未聚焦、未选中的 `cell` 不再输出；无文本的 `row` 用首个后代文本作为标签（如 `row "Sound"`）。
+- 动作列表去掉 `ShowDefaultUI`、`ShowAlternateUI`、`ScrollToVisible`。系统设置侧栏页面输出由 166 行/9400 字符变为 72 行/4770 字符（页面不同：旧记录为辅助功能页、新为键盘页，只作量级参考）。
+
+截图范围（对应第二轮“Codex 只返回文件选择器区域”）：存在 sheet/dialog 时，`getScreenshot` 裁切到模态区域，结果含 `screenshotScope: "modal"`。两个反证：
+1. 裁切起初用宽、高各自的比例映射，得到 2622×606 且缺少底部按钮。原因是 Chrome 窗口超出屏幕底部（AX `[0,258,1470,922]`，屏幕高 956），离屏部分在截图中为透明，导致高度比例偏小。改为统一比例后，同一文件选择器得到 2622×800，包含 Cancel/Select，不含背后页面。
+2. 模态区域另取自身与子元素 frame 的并集，以防 XPC 承载面板报告的 frame 偏小；本次 sheet 的 AX frame `[0,495,1470,448]` 本身已正确，该并集未改变结果。
+
+仍为 PNG（Codex 为 JPEG，148125 字节；1Act 裁切后约 279 KB）；紫色录制标志未处理（用户决定保持现状）。每次检查中最上层窗口均为 T3 Code 或 1Act 预览。单元测试 6/6 通过；原生回归与 UI 测试本轮未重跑。
+
+## 1Act 第三轮复测（对照 Codex 第二轮数据）
+
+本轮因目标不可见而在步骤 1 停止，未与 Codex CUA 对比或执行扩展重连步骤。版本信息（只读）为分支 `cua-parity-round2`、提交 `cccb4f6`。
+
+1Act 首次 `click(5)` 因未先获取本轮新 AX 被拒绝，未发送输入。随后新鲜 AX 返回 Chrome “no visible windows — app may be minimized or have no open window”；紧接着 `getScreenshot()` 返回 `Screenshot unavailable … Check macOS Screen Recording permission`，没有截图文件路径。依据后台操作规则，没有尝试前台激活、shell `open` 或其他运行时。因而第三轮未验证 AX 降噪、模态截图裁切、预览完成态或扩展重连。
+
+前台监控 `test-results/cua-compare/round3/frontlog2.log` 记录 ChatGPT PID 1235 和 1Act PID 11286，没有 Google Chrome 记录；这只能说明日志文件没有采到 Chrome，不能证明测试期外的窗口状态。具体尝试、失败输出及证据路径见 `test-results/cua-compare/round3/summary.md`。置信度：工具错误与监控原文高；关于模态截图和扩展重连的状态未验证。
+
+### 1239622 复测重试（第三轮步骤 1）
+
+用户表示 Chrome 已恢复为后台可见窗口，但提交 `1239622` 的 1Act 新鲜 AX 实际报告 Chrome 的唯一窗口仍为 minimized，并明确拒绝自行恢复（恢复会把窗口带到前台）；其截图接口也明确报 “all 1 window(s) … are minimized”。因此没有点击或粘贴，未完成第三轮步骤 1，后续流程与扩展重连测试未运行。
+
+前台监控在本次短观察期间只记录 ChatGPT PID 1235 和 1Act PID 14317，没有 Google Chrome。证据：`test-results/cua-compare/round3-1239622/step1-before.txt`、`frontlog2.log`。结论置信度高：被测运行时在本次查询时看到 Chrome 窗口处于最小化；截图缺失由最小化状态触发。其余改动效果均未验证。未使用 Codex CUA、未用 shell `open`、未改扩展或点击任何文件选择器按钮。
+
+### ff5066c 第三轮重试：测试窗口未出现在 AX 树
+
+只使用 1Act；监控先行启动。AX 返回的编号树只有 Gemini 窗口（Window 1）。同一运行时的只读 inventory 显示两个 Chrome 窗口：一个标题为空的候选测试窗口（WindowServer ID 1755），另一个为 Gemini（ID 1750）。由于用户要求只操作测试窗口编号，而 AX 并未提供该候选窗口的独立编号段，本轮没有任何 Chrome 点击、输入或截图。监控日志只有 ChatGPT 与 1Act，没有 Chrome。没有改动扩展。
+
+结论：提交 ff5066c 可以读取最小化 Gemini 的 AX，并在返回中说明最小化限制；但本轮没有证据验证该版本对测试窗口的操作能力，因为该窗口未出现在编号 AX 树中。截图、文件选择框、取消和扩展重连均未验证。证据在 `test-results/cua-compare/round3-ff5066c/summary.md`、`inventory.txt`、`frontlog2.log`。置信度高（工具返回与 inventory 所列窗口）；未验证（测试窗口的 AX 内容/可操作性）。
+
+### 最小化窗口（2026-11-29）
+
+用户反馈：目标应用只有最小化窗口时，1Act 只报告“没有可见窗口”，截图报错误导为录屏权限问题，无法继续；而 Codex CUA 会把窗口恢复出来并随即退到后台，只出现一次从 Dock 弹出的动画。
+
+过程与反证：
+1. 先实现“不恢复窗口”的辅助功能操作（提交 `ff5066c`）：最小化的 Chrome 窗口仍可读取约 646 个 AX 节点，可用 AXPress、设值、AXConfirm 操作，但不能截图。该路径保留为恢复失败时的后备，未实测点击。
+2. 实验：对最小化的 Chrome 窗口设置 `AXMinimized=false`。第一次每 100 ms 采样，前台与最上层窗口始终是 T3 Code，截图也显示 Chrome 在后面；第二次在 1Act 内执行时，`frontlog2` 记录 Chrome 成为最上层并停留（前台应用仍为 T3 Code）。结论：恢复后窗口顺序不稳定，不能假设它停在后面。
+3. 修复：恢复完成后，对恢复前的前台应用（不是目标、也不是 1Act）的窗口自下而上执行 AXRaise。复测：`frontlog2` 记录 Chrome 在最上层约 0.54 秒（Dock 弹出动画期间），随后回到 T3 Code；前台应用全程未变；截图正常（906.5 KB 整窗 PNG）。AX 输出首行附注 `(restored a minimized window from the Dock in the background; …)`；若目标成为前台应用，附注改为要求报告前台侵入。
+
+边界：这是对用户正在使用的前台应用窗口执行 AXRaise，不激活目标应用；Dock 动画期间约半秒的可见闪现与 Codex 的表现一致，但不是零干扰。多显示器、全屏 Space、前台应用无 AX 窗口时未验证。
+
+## 1Act 第三轮复测（测试新标签页，2026-11-29）
+
+运行时：1Act CLI；当前工作树 `ee4252a`。用户要求先从 Chrome 工具栏新建标签页，随后只在新标签页里测试，测完关闭测试标签。此前窗口清单显示 Chrome 有 Gemini 与测试候选窗口；本轮首次 1Act AX 实际返回 Gemini 窗口且未标记 minimized。1Act 只点击该窗口的 New tab 工具栏按钮，没有操作页面内容，再把新标签导航到 `chrome://extensions`。本轮没有证据证明是 1Act 恢复了窗口；frontlog 全程没有 Google Chrome 记录。
+
+在新标签页中，AX 确认 Developer mode 开启；Load unpacked 后 AX 仅返回带 `(modal: only this is shown…)` 的文件选择器，Cmd+Shift+G 后仅返回 `GoToWindow`。输入 `/tmp` 后 `Where: tmp`；使用最新 AX 解析出的 `CancelButton` 序号 62 关闭选择器。测试标签最后通过其 selected tab 子项的 Close 按钮（新鲜 AX 序号 126）关闭。未点 Select，未更改扩展。
+
+`turn-ended` 返回 completed，但前台日志没有独立展示预览绿勾或消失事件，绿勾/停留时间未验证。扩展重连实验严格等待 40 秒后执行 `createBrowserTab`，0.29 秒内直接失败，原文 `Cannot communicate with the 1Act Chrome Extension (ws://127.0.0.1:18923)`；未创建 tab，无 tab.close 可调用。之后再次 `turn-ended`。
+
+截图、完整 AX 输出与命令返回记录见 `test-results/cua-compare/round3-final/`。文件选择器截图为 PNG 2623×801、297609 bytes，包含底部 Cancel/Select；Go To 截图 825×619、67001 bytes。其余步骤图片尺寸及文件大小列于 `summary.md`。结论置信度高：1Act 能在这次打开的新标签中执行扩展页/模态文件选择器流程并取消；扩展在 stop 后等待 40 秒仍未连接，重连路径此次失败。置信度高：日志无 Chrome；但日志不能说明未被记录的短于采样间隔事件。预览绿勾/时长未验证。
+
+## Browser Use：扩展重连与 X 媒体下载（2026-11-29 夜间）
+
+- 扩展重连：Codex 第三轮测得“stop 后等 40 秒再 createBrowserTab，0.29 秒即报扩展未连接”。原因是 `assertChromeExtensionConnected()` 在 bridge 的等待逻辑之前就同步抛错；`getTab({url})` 也在未连接时静默跳过 Chrome。两处都改为等待已安装扩展重连（≤35 秒）。复测：stop、等 40 秒后 `createBrowserTab("chrome","https://example.com")` 约 4 秒成功；点击链接后页面跳到 IANA（需等待导航完成，见下）。
+- 已知问题：点击后立即 `getAXState()` 可能仍是导航前页面，需要等待导航完成后再读；尚未改。
+- 新增 `tab.evaluate(expression)`：经 CDP `Runtime.evaluate` 在页面中执行 JS（AX 树不含链接 URL，收集帖子链接需要它）。
+- X 媒体技能（`extension/x-media.js`、`extension/x-media-content.js`、`cua.x.resolveMedia/downloadMedia`）：思路沿用商店中 X 视频下载类扩展——在帖子操作栏加下载按钮，通过公开嵌入数据接口 `cdn.syndication.twimg.com/tweet-result`（token 公式取自 MIT 许可的 vercel/react-tweet）取媒体，选最高码率 mp4 / 原图，交给 `chrome.downloads` 保存到 `Downloads/1Act/X/`。扩展新增 `downloads` 权限和 x.com 内容脚本。
+- 实测（用户已登录的 Chrome，后台标签打开 `x.com/NASA/media`）：内容脚本给页面上 5 条含视频的帖子都加了按钮；`cua.x.downloadMedia` 下载 `NASA_2125641758432284978.mp4`（10.4 Mbps 变体，2,272,074 字节，Chrome 报告 complete）；在页面上由 1Act 后台点击“Download media (1Act)”按钮，按钮变为 ✓ 并提示已保存。窗口层级记录中 Chrome 始终未到最上层。
+- 未验证：文件内容本身（读取 `~/Downloads` 被 macOS 隐私保护拦截，未替用户批准系统提示）；图片/GIF/多媒体帖子；受保护或已删除帖子的报错；TikTok。
+- 子代理实测（Gemini 4 Hydrogen，经 delegate_task，只给用户原话和 SKILL.md）：一次成功下载 `NASA_2124940993489162256.mp4`（1920×1080，10.4 Mbps，complete）。它反馈两点困惑：首次 `js` 调用没看到 API 说明（说明每个守护进程会话只打印一次，已被之前的调用用掉）；`resolveMedia` 不打印结果。已加 `1act docs` 命令随时打印 API 说明、SKILL.md 首段提示先运行它；`resolveMedia` 改为打印摘要。窗口层级记录中 Chrome 未到最上层。
+- 导航等待：Chrome 标签的 click、Return、back、forward 之后，若 0.7 秒内开始导航则等待加载完成（≤10 秒）。复测：点击 example.com 的 “Learn more” 后立即 `getAXState()`，已是 IANA “Example Domains” 页面。扩展 `getTabMeta` 新增 `status` 字段。
+
+
+### X 媒体下载覆盖补强（2026-11-29，独立 Node 检查）
+
+此前“图片/GIF/多媒体帖子未验证”的条目已有新证据：[详细记录及开放边界](2026-11-29-x-media.md)。仅用 Node 导入仓库扩展解析器并请求公开 embed 数据，无 Chrome 操作、扩展重载、下载或 Codex CUA。单图、双图、四图、GIF→MP4、混合图/视频、引用 NASA 图像和单视频均解析正确，返回媒体 URL 的单次 HEAD 为 200 且 content-type 匹配；引用媒体新增 `fromQuote`、`sourcePostId` 和文件名 quote 标识。图片格式/编号、受保护/敏感/墓碑/空结果错误，以及照片/GIF 按钮重渲染去重由确定性测试覆盖。
+
+开放项更新：真实受保护账户样例、用户 Chrome 中新按钮行为和最终下载文件解码仍未验证；公开 embed 不区分删除、保护和部分敏感限制，因此只报告可知范围，不声称可下载所有受限帖子。旧 GIF 样例已 tombstone、两个引用样例只有文字等反例保留在 evidence JSON 中。TikTok 不在本次范围。
+
+## TikTok 单视频下载（2026-11-29，独立工作树）
+
+新增 `cua.tiktok.resolveMedia/downloadMedia` 与页面按钮。创作者权限按网页
+`author.downloadSetting` 判定：只接受数值 0；若 item 同时提供 downloadSetting，
+也必须为 0。未知、禁用、私密、移除及缺少下载版本均拒绝；只取 downloadAddr，
+不回退播放地址。文件保存为 `Downloads/1Act/TikTok/`。
+
+1Act CLI/扩展后台页面观察确认两例：官方公开视频的 permission=0 且带凭据/Referer
+GET 返回 200 video/mp4；另一公开视频 permission=3、downloadAddr 为空。尚未安装
+该工作树扩展，页面按钮和实际保存仍是待验证项。商店页脚本受 Chrome 限制，未读取
+列表；遗留的本次自建商店 tab 需按 ID 定向清理，不能清理整个共享 session。
+证据、参考实现、许可及开放项见 [TikTok 调查](2026-11-29-tiktok-media.md)。
+
+## Media registry / reusable pipeline (2026-11-29, offline worktree)
+
+X and TikTok now route through bundled adapters and a mandatory policy pipeline;
+`cua.skills.list/describe/run` and fixed MCP discovery tools expose the operations.
+The [implementation evidence and open issues](2026-11-29-media-skills.md) preserve
+initial test failures and distinguish deterministic verification from live media
+validation. Existing X/TikTok live-download and final-file-decoding open items
+remain open; this worktree did not reload the shared extension or restart the
+production daemon. User adapters and network sniffing are deferred.
+
+## Tab lifecycle / takeover follow-up (isolated implementation)
+
+[Implementation evidence and open-issue ledger](2026-11-29-tab-lifecycle.md) records
+persistent per-session tab ownership, user-tab release rules, default/idle cleanup,
+manual takeover preview/notification plumbing, function evaluate and background
+page-side scrolling. Deterministic and standalone UI checks pass; real Chrome,
+notification delivery and lazy-loading acceptance remain open. No live extension or
+production service was restarted by this implementation work.

@@ -17,6 +17,7 @@ struct CachedElement {
 /// - Automatic clipboard snapshot & restore on paste()
 /// - Turn-end completion lifecycle (`turnEnded`) triggering 30s checkmark fadeout
 final class MacComputerUseEngine: @unchecked Sendable {
+  var actionRecorder: ActionWindowRecorder?
   private var elementCache: [String: [Int: CachedElement]] = [:]
   private var appWindowFrameCache: [String: CGRect] = [:]
   private var targetWindows: [String: AXUIElement] = [:]
@@ -25,12 +26,17 @@ final class MacComputerUseEngine: @unchecked Sendable {
   private let backgroundInput = BackgroundInput()
   private var inputDestination: BackgroundInput.Destination?
   private var activeAppPresentationIds: Set<String> = []
+  /// Agent session of the request being handled (set per RPC on rpcQueue).
+  var currentSession = "default"
+  /// App card -> sessions that are using it. One agent's turn end must not complete another
+  /// agent's card in the shared preview.
+  private var appCardSessions: [String: Set<String>] = [:]
   private var focusRestoreTarget: NSRunningApplication?
 
   private let cancelLock = NSLock()
   private var _cancelled = false
 
-  weak var pipStack: PIPStackController?
+  weak var pipStack: PIPHostRouter?
   weak var cursorWindow: ComputerUseCursorWindowController?
   var hudEnabled: Bool = (ProcessInfo.processInfo.environment["ONEACT_NO_HUD"] != "1")
 
@@ -47,6 +53,12 @@ final class MacComputerUseEngine: @unchecked Sendable {
     "AXRadioGroup", "AXSplitGroup", "AXGroup", "AXStaticText", "AXHeading",
     "AXImage", "AXBrowser", "AXColumn"
   ]
+  /// The app's actual keyboard focus for the snapshot being built. Many list cells report
+  /// AXFocused=true whenever their list has focus, so per-element AXFocused is not trusted.
+  private var snapshotFocusedElement: AXUIElement?
+  /// Generic actions every row/cell exposes; they carry no task information.
+  private let noiseActions: Set<String> = ["AXShowDefaultUI", "AXShowAlternateUI", "AXScrollToVisible"]
+
   private let ignoredRoles: Set<String> = [
     "AXScrollBar", "AXValueIndicator", "AXGrowArea", "AXSplitter"
   ]
@@ -89,6 +101,23 @@ final class MacComputerUseEngine: @unchecked Sendable {
       "platform": "darwin",
       "frontmostPID": Int(NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0)
     ]
+  }
+
+  /// Read-only recorder metadata; never launches, restores or raises a window.
+  func recordingMetadata(appQuery: String, elementIndex: Int?) throws -> [String: Any] {
+    guard let app = findRunningApp(appQuery), let bundle = app.bundleIdentifier,
+          let window = targetWindows[bundle], !isMinimized(window),
+          let id = windowID(window, pid: app.processIdentifier), let frame = axFrame(window) else {
+      throw NSError(domain: "1ActRecording", code: 1, userInfo: [NSLocalizedDescriptionKey: "Recorder needs a known non-minimized window; getAXState first"])
+    }
+    func rect(_ r: CGRect) -> [String: Double] { ["x": Double(r.minX), "y": Double(r.minY), "width": Double(r.width), "height": Double(r.height)] }
+    var result: [String: Any] = ["windowId": Int(id), "windowFrame": rect(frame)]
+    if let idx = elementIndex, let el = elementCache[bundle]?[idx] {
+      if let r = axFrame(el.element) { result["elementBounds"] = rect(r); result["screenPoint"] = [Double(r.midX), Double(r.midY)]; result["windowPoint"] = [Double(r.midX-frame.minX), Double(r.midY-frame.minY)] }
+      result["role"] = el.role
+      result["label"] = axString(el.element, kAXTitleAttribute as String) ?? axString(el.element, kAXDescriptionAttribute as String) ?? ""
+    }
+    return result
   }
 
   func listApps() -> [[String: Any]] {
@@ -267,8 +296,14 @@ final class MacComputerUseEngine: @unchecked Sendable {
 
   /// `turn_ended` for Computer Use: hide floating cursor, restore focus if stolen, trigger 30s checkmark on PiP cards.
   func handleTurnEnded(status: String) {
-    let ids = activeAppPresentationIds
-    activeAppPresentationIds.removeAll()
+    let session = currentSession
+    var ids: [String] = []
+    for id in activeAppPresentationIds {
+      var users = appCardSessions[id] ?? []
+      users.remove(session)
+      if users.isEmpty { ids.append(id); appCardSessions[id] = nil } else { appCardSessions[id] = users }
+    }
+    activeAppPresentationIds.subtract(ids)
     DispatchQueue.main.async { [weak self] in
       guard let self = self else { return }
       self.cursorWindow?.hide()
@@ -293,6 +328,7 @@ final class MacComputerUseEngine: @unchecked Sendable {
     let pid = app.processIdentifier
     let windowId = targetWindows[bundleId].flatMap { windowID($0, pid: pid) }
     activeAppPresentationIds.insert(presentationId)
+    appCardSessions[presentationId, default: []].insert(currentSession)
     DispatchQueue.main.async { [weak self] in
       self?.pipStack?.upsertPresentation(presentationId: presentationId, mode: "app", title: name, base64: nil, pid: pid, windowId: windowId)
     }
@@ -329,6 +365,14 @@ final class MacComputerUseEngine: @unchecked Sendable {
     let pid = app.processIdentifier
     let axApp = AXUIElementCreateApplication(pid)
     AXUIElementSetMessagingTimeout(axApp, 1.0)
+    var focusedRef: CFTypeRef?
+    if AXUIElementCopyAttributeValue(axApp, kAXFocusedUIElementAttribute as CFString, &focusedRef) == .success,
+       let ref = focusedRef, CFGetTypeID(ref) == AXUIElementGetTypeID() {
+      snapshotFocusedElement = (ref as! AXUIElement)
+    } else {
+      snapshotFocusedElement = nil
+    }
+    defer { snapshotFocusedElement = nil }
 
     var cache: [Int: CachedElement] = [:]
     var nextId = 1
@@ -336,6 +380,16 @@ final class MacComputerUseEngine: @unchecked Sendable {
     lines.append("App: \(displayName) (\(bundleId)) [pid=\(pid)]")
 
     var windows = orderedWindows(axApp)
+    var modalFrameForCapture: CGRect?
+    var noWindowReason: String?
+    var restoreNote: String?
+    // Only minimized windows: restore one in the background (AXMinimized=false keeps the app
+    // inactive and the window behind the current front window on macOS 26), then treat it as a
+    // normal visible window so screenshots, sheets and routed input work.
+    if let first = windows.first, isMinimized(first), restoreWindowInBackground(first, app: app) {
+      restoreNote = restoredNoteText(app: app)
+      windows = orderedWindows(axApp)
+    }
     // Keep the selected background window consistent across AX, input and capture.
     if let selected = targetWindows[bundleId],
        let i = windows.firstIndex(where: { CFEqual($0, selected) }),
@@ -346,21 +400,75 @@ final class MacComputerUseEngine: @unchecked Sendable {
     targetWindows[bundleId] = windows.first
     ensurePipForApp(app)
 
+    if let note = restoreNote { lines.append(note) }
     if windows.isEmpty {
-      lines.append("  (no visible windows — app may be minimized or have no open window)")
+      let minimized = axElements(axApp, kAXWindowsAttribute).filter { axBool($0, kAXMinimizedAttribute) == true }
+      if minimized.isEmpty {
+        lines.append("  (no open window)")
+        noWindowReason = "\(displayName) has no open window."
+      } else {
+        for win in minimized {
+          lines.append("  (minimized) \"\(escapeText(axString(win, kAXTitleAttribute) ?? "(untitled)"))\"")
+        }
+        lines.append("  (all windows are minimized; 1Act does not restore them because that would bring the window to the front. Ask the user to restore one, then read the state again.)")
+        noWindowReason = "all \(minimized.count) window(s) of \(displayName) are minimized; ask the user to restore one (1Act does not restore windows)."
+      }
     } else {
       if let firstFrame = axFrame(windows[0]) {
         appWindowFrameCache[bundleId] = firstFrame
       }
+      if isMinimized(windows[0]) {
+        noWindowReason = "the only usable window of \(displayName) is minimized; macOS does not draw minimized windows, so there is nothing to capture. Accessibility reads and actions still work. 1Act does not restore windows (that would bring them to the front)."
+      }
       var totalNodes = 0
       var visited = Set<AXUIElement>()
       let maxNodes = 600
-      for (wIdx, win) in windows.prefix(6).enumerated() {
+
+      // A sheet/dialog (file picker, confirmation) blocks its window: show only the innermost
+      // one, like the user sees it, instead of the whole window and other windows behind it.
+      var modal: AXUIElement?
+      var cursor = windows[0]
+      for _ in 0..<4 {
+        guard let next = modalChildren(cursor).last else { break }
+        modal = next
+        cursor = next
+      }
+      if let modal {
+        let win = windows[0]
+        modalFrameForCapture = visualFrame(of: modal, depth: 2)
+        let winTitle = axString(win, kAXTitleAttribute) ?? "(untitled)"
+        let frameStr = axFrame(win).map { "[\(Int($0.origin.x)), \(Int($0.origin.y)), \(Int($0.size.width)), \(Int($0.size.height))]" } ?? ""
+        let focusedFlag = (axBool(win, kAXMainAttribute) == true) ? " (main)" : ""
+        lines.append("Window 1: \"\(escapeText(winTitle))\" \(frameStr)\(focusedFlag)")
+        let role = simplifyRole(axString(modal, kAXRoleAttribute) ?? "AXSheet", subrole: axString(modal, kAXSubroleAttribute))
+        let label = firstNonEmpty(axString(modal, kAXTitleAttribute), axString(modal, kAXDescriptionAttribute), nil)
+        var header = "  \(role)"
+        if let label { header += " \"\(escapeText(truncate(label, 120)))\"" }
+        if let ident = axString(modal, "AXIdentifier"), !ident.isEmpty, !ident.hasPrefix("_NS:") { header += " id=\"\(escapeText(ident))\"" }
+        lines.append(header + " (modal: only this is shown; the window behind it is blocked until it closes)")
+        walkAX(
+          element: modal,
+          window: modal,
+          clipFrame: nil,
+          depth: 2,
+          maxDepth: 24,
+          nextId: &nextId,
+          totalNodes: &totalNodes,
+          maxNodes: maxNodes,
+          visited: &visited,
+          cache: &cache,
+          lines: &lines
+        )
+        if totalNodes >= maxNodes { lines.append("  ... (truncated at \(maxNodes) elements)") }
+      }
+
+      for (wIdx, win) in windows.prefix(6).enumerated() where modal == nil {
         let winTitle = axString(win, kAXTitleAttribute) ?? "(untitled)"
         let frame = axFrame(win)
         let frameStr = frame.map { "[\(Int($0.origin.x)), \(Int($0.origin.y)), \(Int($0.size.width)), \(Int($0.size.height))]" } ?? ""
         let focusedFlag = (axBool(win, kAXMainAttribute) == true) ? " (main)" : ""
-        lines.append("Window \(wIdx + 1): \"\(escapeText(winTitle))\" \(frameStr)\(focusedFlag)")
+        let minimizedFlag = isMinimized(win) ? " (minimized: accessibility actions only — no screenshots; keys limited to typing and Return)" : ""
+        lines.append("Window \(wIdx + 1): \"\(escapeText(winTitle))\" \(frameStr)\(focusedFlag)\(minimizedFlag)")
         walkAX(
           element: win,
           window: win,
@@ -396,8 +504,13 @@ final class MacComputerUseEngine: @unchecked Sendable {
       if let id = windows.first.flatMap({ windowID($0, pid: pid) }),
          let captured = WindowStreamCapture.captureSingleWindowPng(pid: pid, windowId: id, outputPath: outPath) {
         result["screenshotPath"] = captured
+        // While a sheet/dialog blocks the window, the image shows only that modal (matches the AX scope).
+        if let modalFrame = modalFrameForCapture, let windowFrame = windows.first.flatMap({ axFrame($0) }),
+           WindowStreamCapture.cropPng(atPath: captured, windowFrame: windowFrame, to: modalFrame) {
+          result["screenshotScope"] = "modal"
+        }
       } else {
-        result["screenshotError"] = "Could not capture the selected window. Verify screen capture in 1Act setup."
+        result["screenshotError"] = noWindowReason ?? "Could not capture the selected window. Verify screen capture in 1Act setup."
       }
     }
 
@@ -438,7 +551,7 @@ final class MacComputerUseEngine: @unchecked Sendable {
       let placeholder = axString(child, kAXPlaceholderValueAttribute)
       let help = axString(child, kAXHelpAttribute)
       let enabled = axBool(child, kAXEnabledAttribute)
-      let focused = axBool(child, kAXFocusedAttribute)
+      let focused: Bool? = snapshotFocusedElement.map { CFEqual($0, child) }
       let selected = axBool(child, kAXSelectedAttribute)
       let actions = axActionNames(child)
 
@@ -447,7 +560,10 @@ final class MacComputerUseEngine: @unchecked Sendable {
       let isVisibleFrame = frame == nil || (frame!.size.width > 0 && frame!.size.height > 0)
 
       let shouldEmit: Bool
-      if !isVisibleFrame && !isInteractive {
+      if role == "AXCell" && !hasText && focused != true && selected != true {
+        // Empty wrapper cell: its text is reported on the row / child text instead.
+        shouldEmit = false
+      } else if !isVisibleFrame && !isInteractive {
         shouldEmit = false
       } else if isInteractive {
         shouldEmit = true
@@ -472,7 +588,10 @@ final class MacComputerUseEngine: @unchecked Sendable {
         }
 
         parts.append(shortRole)
-        let label = firstNonEmpty(title, desc, help)
+        var label = firstNonEmpty(title, desc, help)
+        if label == nil, (value ?? "").isEmpty, role == "AXRow" || role == "AXOutlineRow" {
+          label = firstDescendantText(child, depth: 3)
+        }
         if let label = label { parts.append("\"\(escapeText(truncate(label, 120)))\"") }
         if let val = value, !val.isEmpty, val != label {
           parts.append("value=\"\(escapeText(truncate(val, 160)))\"")
@@ -485,8 +604,13 @@ final class MacComputerUseEngine: @unchecked Sendable {
         if focused == true { flags.append("focused") }
         if selected == true { flags.append("selected") }
         if !flags.isEmpty { parts.append("(\(flags.joined(separator: ", ")))") }
+        // Stable developer identifier (e.g. OKButton, CancelButton, PathTextField); survives
+        // localization unlike titles. AppKit's auto-generated "_NS:" identifiers are noise.
+        if let ident = axString(child, "AXIdentifier"), !ident.isEmpty, !ident.hasPrefix("_NS:"), ident.count <= 60 {
+          parts.append("id=\"\(escapeText(ident))\"")
+        }
 
-        var extraActions = actions.filter { $0 != "AXPress" && $0 != "AXShowMenu" && $0.hasPrefix("AX") }
+        var extraActions = actions.filter { $0 != "AXPress" && $0 != "AXShowMenu" && $0.hasPrefix("AX") && !noiseActions.contains($0) }
           .map { String($0.dropFirst(2)) }
         if actions.contains("AXShowMenu") { extraActions.append("ShowMenu") }
         if !extraActions.isEmpty { parts.append("[actions: \(extraActions.prefix(4).joined(separator: ", "))]") }
@@ -552,9 +676,11 @@ final class MacComputerUseEngine: @unchecked Sendable {
   private func orderedWindows(_ axApp: AXUIElement) -> [AXUIElement] {
     let windows = axElements(axApp, kAXWindowsAttribute).filter {
       guard let frame = axFrame($0) else { return true }
-      return frame.width >= 100 && frame.height >= 50 && axBool($0, kAXMinimizedAttribute) != true
+      return frame.width >= 100 && frame.height >= 50
     }
     func rank(_ window: AXUIElement) -> Int {
+      // Minimized windows stay usable through accessibility actions, but a visible window wins.
+      if axBool(window, kAXMinimizedAttribute) == true { return -1 }
       if !modalChildren(window).isEmpty { return 3 }
       if axBool(window, kAXFocusedAttribute) == true { return 2 }
       if axBool(window, kAXMainAttribute) == true { return 1 }
@@ -566,16 +692,26 @@ final class MacComputerUseEngine: @unchecked Sendable {
     }.map(\.element)
   }
 
-  /// Match public AX and CG frames; never guess by the first process window.
-  private func windowID(_ window: AXUIElement, pid: pid_t) -> CGWindowID? {
-    guard let frame = axFrame(window) else { return nil }
+  private func windowCandidates(pid: pid_t) -> [WindowIdentity.Candidate] {
     let candidates = collectVisibleWindowsByPid()[Int(pid)] ?? []
-    let matches = candidates.compactMap { item -> WindowIdentity.Candidate? in
+    return candidates.compactMap { item -> WindowIdentity.Candidate? in
       guard let id = item["id"] as? Int, let bounds = item["bounds"] as? [String: Any],
             let rect = CGRect(dictionaryRepresentation: bounds as CFDictionary) else { return nil }
       return WindowIdentity.Candidate(id: CGWindowID(id), title: item["title"] as? String ?? "", frame: rect)
     }
-    return WindowIdentity.choose(frame: frame, title: axString(window, kAXTitleAttribute) ?? "", candidates: matches)
+  }
+
+  /// Match public AX and CG frames; never guess by the first process window.
+  private func windowID(_ window: AXUIElement, pid: pid_t) -> CGWindowID? {
+    guard let frame = axFrame(window) else { return nil }
+    return WindowIdentity.choose(frame: frame, title: axString(window, kAXTitleAttribute) ?? "", candidates: windowCandidates(pid: pid))
+  }
+
+  /// Input routing only: exact match first, then a unique containing window for in-window dialogs.
+  private func inputWindowID(_ window: AXUIElement, pid: pid_t) -> CGWindowID? {
+    if let id = windowID(window, pid: pid) { return id }
+    guard let frame = axFrame(window) else { return nil }
+    return WindowIdentity.chooseContaining(frame: frame, candidates: windowCandidates(pid: pid))
   }
 
   private func prepareInput(_ app: NSRunningApplication, window: AXUIElement? = nil, foreground: Bool) throws {
@@ -598,7 +734,7 @@ final class MacComputerUseEngine: @unchecked Sendable {
       guard let modal = modalChildren(inputWindow).last else { break }
       inputWindow = modal
     }
-    guard let id = windowID(inputWindow, pid: app.processIdentifier) else {
+    guard let id = inputWindowID(inputWindow, pid: app.processIdentifier) else {
       throw NSError(domain: "OneActMac", code: 409, userInfo: [NSLocalizedDescriptionKey: "Could not identify the exact background input window. No input was sent."])
     }
     inputDestination = try backgroundInput.prepare(pid: app.processIdentifier, windowId: id)
@@ -636,6 +772,22 @@ final class MacComputerUseEngine: @unchecked Sendable {
         throw NSError(domain: "OneActMac", code: 404, userInfo: [
           NSLocalizedDescriptionKey: "Element index \(idx) not found for \(bundleId). Call getAXState() first."
         ])
+      }
+      if isMinimized(cached.window) {
+        guard !foreground else { throw minimizedError("Foreground input") }
+        targetWindows[bundleId] = cached.window
+        let actions = axActionNames(cached.element)
+        if isPlainLeftSingle, actions.contains("AXPress"),
+           AXUIElementPerformAction(cached.element, kAXPressAction as CFString) == .success {
+          usleep(130_000)
+          return
+        }
+        let textRoles: Set<String> = ["AXTextField", "AXTextArea", "AXSearchField", "AXComboBox"]
+        if isPlainLeftSingle, textRoles.contains(cached.role),
+           AXUIElementSetAttributeValue(cached.element, kAXFocusedAttribute as CFString, kCFBooleanTrue) == .success {
+          return
+        }
+        throw minimizedError("Clicking element \(idx)")
       }
       try prepareInput(app, window: cached.window, foreground: foreground)
       wid = windowID(cached.window, pid: pid).map(Int64.init)
@@ -858,6 +1010,16 @@ final class MacComputerUseEngine: @unchecked Sendable {
   func pressKey(appQuery: String, key: String, durationMs: Int?, foreground: Bool = false) throws {
     try checkNotCancelled()
     let app = try ensureApp(appQuery, activate: false)
+    if minimizedInputWindow(app) != nil {
+      let k = key.lowercased()
+      guard k == "return" || k == "enter" || k == "kp_enter",
+            let field = focusedElement(app),
+            AXUIElementPerformAction(field, "AXConfirm" as CFString) == .success else {
+        throw minimizedError("Key '\(key)'")
+      }
+      ensurePipForApp(app)
+      return
+    }
     try prepareInput(app, foreground: foreground)
     let pid = app.processIdentifier
     ensurePipForApp(app)
@@ -877,6 +1039,15 @@ final class MacComputerUseEngine: @unchecked Sendable {
   func typeText(appQuery: String, text: String, foreground: Bool = false) throws {
     try checkNotCancelled()
     let app = try ensureApp(appQuery, activate: false)
+    if minimizedInputWindow(app) != nil {
+      // No window to receive key events: write into the focused field (replaces its value).
+      guard let field = focusedElement(app),
+            AXUIElementSetAttributeValue(field, kAXValueAttribute as CFString, text as CFTypeRef) == .success else {
+        throw minimizedError("Typing (no settable focused field)")
+      }
+      ensurePipForApp(app)
+      return
+    }
     try prepareInput(app, foreground: foreground)
     let pid = app.processIdentifier
     ensurePipForApp(app)
@@ -1095,6 +1266,93 @@ final class MacComputerUseEngine: @unchecked Sendable {
     guard AXUIElementCopyActionNames(el, &arr) == .success, let names = arr as? [String] else { return [] }
     return names
   }
+  private var frontBeforeRestore: pid_t?
+
+  /// Un-minimizes a window without activating its app. Returns true once it is no longer minimized.
+  private func restoreWindowInBackground(_ window: AXUIElement, app: NSRunningApplication) -> Bool {
+    frontBeforeRestore = NSWorkspace.shared.frontmostApplication?.processIdentifier
+    guard AXUIElementSetAttributeValue(window, kAXMinimizedAttribute as CFString, kCFBooleanFalse) == .success else { return false }
+    var restored = false
+    for _ in 0..<40 {  // the Dock animation takes ~0.3-0.6 s
+      if !isMinimized(window), windowID(window, pid: app.processIdentifier) != nil {
+        restored = true
+        break
+      }
+      usleep(25_000)
+    }
+    if !restored { restored = !isMinimized(window) }
+    // The restored window may be ordered above other apps (observed on macOS 26) even though its
+    // app stays inactive. Re-raise the already-front app's windows, bottom-up to keep their order,
+    // so the target ends up behind again. This acts only on the app the user is already using.
+    if restored, let frontPid = frontBeforeRestore, frontPid != app.processIdentifier,
+       frontPid != ProcessInfo.processInfo.processIdentifier {
+      usleep(80_000)
+      let frontWindows = axElements(AXUIElementCreateApplication(frontPid), kAXWindowsAttribute)
+        .filter { !isMinimized($0) }
+      for w in frontWindows.reversed() { AXUIElementPerformAction(w, kAXRaiseAction as CFString) }
+      usleep(60_000)
+    }
+    return restored
+  }
+
+  private func restoredNoteText(app: NSRunningApplication) -> String {
+    let front = NSWorkspace.shared.frontmostApplication?.processIdentifier
+    if front == app.processIdentifier && frontBeforeRestore != app.processIdentifier {
+      return "  (restored a minimized window from the Dock, but \(app.localizedName ?? "the app") became the frontmost app — report this as a foreground intrusion)"
+    }
+    return "  (restored a minimized window from the Dock in the background; the frontmost app did not change)"
+  }
+
+  private func isMinimized(_ window: AXUIElement) -> Bool {
+    axBool(window, kAXMinimizedAttribute) == true
+  }
+
+  /// The window input would go to, if it is minimized (no WindowServer window to route events to).
+  private func minimizedInputWindow(_ app: NSRunningApplication) -> AXUIElement? {
+    let bundleId = app.bundleIdentifier ?? ""
+    let windows = orderedWindows(AXUIElementCreateApplication(app.processIdentifier))
+    let selected = targetWindows[bundleId] ?? windows.first
+    guard let window = selected, isMinimized(window) else { return nil }
+    return window
+  }
+
+  private func focusedElement(_ app: NSRunningApplication) -> AXUIElement? {
+    var ref: CFTypeRef?
+    guard AXUIElementCopyAttributeValue(AXUIElementCreateApplication(app.processIdentifier), kAXFocusedUIElementAttribute as CFString, &ref) == .success,
+          let value = ref, CFGetTypeID(value) == AXUIElementGetTypeID() else { return nil }
+    return (value as! AXUIElement)
+  }
+
+  private func minimizedError(_ what: String) -> NSError {
+    NSError(domain: "OneActMac", code: 409, userInfo: [NSLocalizedDescriptionKey:
+      "\(what) is not possible while the window is minimized (no event target). Accessibility press/focus, typing into the focused field and Return work; otherwise ask the user to restore the window. No input was sent."])
+  }
+
+  /// Remote (XPC-hosted) sheets such as the file picker can report a frame smaller than what is
+  /// drawn; the union with their children's frames covers the visible panel including its buttons.
+  private func visualFrame(of element: AXUIElement, depth: Int) -> CGRect? {
+    var result = axFrame(element).flatMap { $0.width > 0 && $0.height > 0 ? $0 : nil }
+    guard depth > 0, let children = axChildren(element) else { return result }
+    for child in children {
+      if let f = visualFrame(of: child, depth: depth - 1) {
+        result = result.map { $0.union(f) } ?? f
+      }
+    }
+    return result
+  }
+
+  /// Text of the first static text / labelled descendant, used to label textless rows.
+  private func firstDescendantText(_ element: AXUIElement, depth: Int) -> String? {
+    guard depth > 0, let children = axChildren(element) else { return nil }
+    for child in children {
+      if let text = firstNonEmpty(axString(child, kAXTitleAttribute), axString(child, kAXDescriptionAttribute), axValueString(child)) {
+        return text
+      }
+      if let nested = firstDescendantText(child, depth: depth - 1) { return nested }
+    }
+    return nil
+  }
+
   private func firstNonEmpty(_ values: String?...) -> String? {
     for v in values {
       if let s = v?.trimmingCharacters(in: .whitespacesAndNewlines), !s.isEmpty { return s }

@@ -1,4 +1,8 @@
+import { skillNativeOptions } from './skill-native.mjs';
+import { UserSkills } from './user-skills.mjs';
+import { connectSkillBridge } from './skill-bridge.mjs';
 import fs from "node:fs";
+import { createSkillRegistry, SKILL_META_TOOLS } from "./skill-registry.mjs";
 import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
@@ -29,6 +33,13 @@ export async function runMcpServer() {
     runtimeDir,
     surfaces: { computer: true, browser: true },
   });
+
+  const skills = createSkillRegistry(async (method, args) => {
+    await browserRuntime.assertChromeExtensionConnected();
+    return browserRuntime.extensionBridge.call(method, args, { timeoutMs: method === 'mediaDownload' || method === 'skillSave' ? 180_000 : 45_000 });
+  }, { runtimeDir: macRuntimeDir, ...skillNativeOptions(macClient,browserRuntime,macRuntimeDir) });
+
+  connectSkillBridge(browserRuntime.extensionBridge, new UserSkills({runtimeDir:macRuntimeDir,...skillNativeOptions(macClient,browserRuntime,macRuntimeDir), call: async (method,args) => {await browserRuntime.assertChromeExtensionConnected();return browserRuntime.extensionBridge.call(method,args,{timeoutMs:180_000});}}));
 
   const send = (msg) => {
     process.stdout.write(JSON.stringify(msg) + "\n");
@@ -98,6 +109,7 @@ export async function runMcpServer() {
               id: req.id,
               result: {
                 tools: [
+                  ...SKILL_META_TOOLS,
                   {
                     name: "js",
                     description: TOOL_JS_DESCRIPTION,
@@ -151,8 +163,18 @@ export async function runMcpServer() {
             const toolName = req.params?.name;
             const args = req.params?.arguments || {};
 
+            if (['skills_list', 'skills_describe', 'skills_run'].includes(toolName)) {
+              try {
+                const value = toolName === 'skills_list' ? skills.list() : toolName === 'skills_describe' ? skills.describe(args.name) : await skills.run(args.name, args.args || {}, {version:args.version});
+                send({ jsonrpc: '2.0', id: req.id, result: { content: [{ type: 'text', text: JSON.stringify(value) }], isError: false } });
+              } catch (error) {
+                send({ jsonrpc: '2.0', id: req.id, result: { content: [{ type: 'text', text: error.message }], isError: true } });
+              }
+              break;
+            }
+
             if (toolName === "turn_ended") {
-              await browserRuntime.handleTurnEnded({ closeUnmarked: Boolean(args.close_unmarked_tabs), status: args.status || "completed" });
+              await browserRuntime.handleTurnEnded({ closeUnmarked: args.close_unmarked_tabs ?? true, status: args.status || "completed" });
               await macClient.turnEnded({ status: args.status || "completed" });
               send({
                 jsonrpc: "2.0",

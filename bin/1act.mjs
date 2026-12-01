@@ -1,13 +1,14 @@
 #!/usr/bin/env node
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import fs from "node:fs";
+import { skillCli } from "../src/skill-cli.mjs";
 import http from "node:http";
 import net from "node:net";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { getRuntimeDir, getSocketPath } from "../src/daemon.mjs";
 import { CORE_DOCUMENTATION } from "../src/instructions.mjs";
-import { ensureInstalledAppBundle, INSTALLED_APP_DIR } from "../src/mac-client.mjs";
+import { ensureInstalledAppBundle, resolveMacAppBundle } from "../src/mac-client.mjs";
 import { runMcpServer } from "../src/mcp-server.mjs";
 import { callerProcessChain } from "../src/presentation-host.mjs";
 
@@ -29,30 +30,94 @@ function sendDaemonRpc(sockPath, method, params = {}, timeoutMs = 130_000) {
       else resolve(val);
     };
 
-    const timer = setTimeout(() => {
-      finish(new Error(`Daemon RPC "${method}" timed out after ${timeoutMs}ms`));
-    }, timeoutMs);
+    let timer;
+    const arm = (ms) => {
+      clearTimeout(timer);
+      timer = setTimeout(() => {
+        finish(new Error(`Daemon RPC "${method}" timed out after ${ms}ms`));
+      }, ms);
+    };
+    arm(timeoutMs);
 
     client.on("connect", () => {
-      client.write(JSON.stringify({ id: 1, method, params }) + "\n");
+      client.write(JSON.stringify({ id: 1, method, params: { ...callerSession(), ...params } }) + "\n");
     });
 
     client.on("data", (chunk) => {
       buffer += chunk.toString("utf8");
-      const idx = buffer.indexOf("\n");
-      if (idx !== -1) {
+      let idx;
+      while ((idx = buffer.indexOf("\n")) !== -1) {
         const line = buffer.slice(0, idx).trim();
+        buffer = buffer.slice(idx + 1);
+        if (!line) continue;
+        let msg;
         try {
-          finish(null, JSON.parse(line));
+          msg = JSON.parse(line);
         } catch (err) {
           finish(err);
+          return;
         }
+        if (msg.event === "queued") {
+          // Queue time does not count against the execution timeout.
+          const h = msg.holder;
+          console.error(
+            `[1act] busy: ${h ? `another agent (${h.label}) has been using 1Act for ${Math.round(h.runningMs / 1000)}s` : "other agents are ahead"}; ` +
+              `you are #${msg.position} in the queue. Waiting up to ${Math.round(msg.queueTimeoutMs / 1000)}s — do not retry, your call will run automatically.`
+          );
+          arm(msg.queueTimeoutMs + timeoutMs + 5_000);
+          continue;
+        }
+        if (msg.event === "started") {
+          console.error(`[1act] 1Act is free; running now (waited ${(msg.waitedMs / 1000).toFixed(1)}s).`);
+          arm(timeoutMs);
+          continue;
+        }
+        finish(null, msg);
+        return;
       }
     });
 
     client.on("error", (err) => finish(err));
     client.on("close", () => finish(new Error("Daemon connection closed before response")));
   });
+}
+
+const SESSION_SKIP = new Set(["sh", "bash", "zsh", "fish", "dash", "ksh", "tcsh", "login", "env", "node", "timeout", "sudo", "script", "xargs", "npx", "npm", "1act"]);
+let cachedSession = null;
+
+// Identifies the calling agent: ONEACT_SESSION if set, else the nearest ancestor that is not a
+// shell or Node wrapper (e.g. the `claude` / `codex` process of one agent thread).
+function callerSession() {
+  if (cachedSession) return cachedSession;
+  if (process.env.ONEACT_SESSION) {
+    cachedSession = { session: process.env.ONEACT_SESSION, label: process.env.ONEACT_SESSION };
+    return cachedSession;
+  }
+  cachedSession = { session: "default", label: "default" };
+  try {
+    const pids = callerProcessChain();
+    const out = execFileSync("/bin/ps", ["-o", "pid=,comm=", "-p", pids.join(",")], { encoding: "utf8", timeout: 1000 });
+    const names = new Map(
+      out
+        .trim()
+        .split("\n")
+        .map((l) => l.trim().match(/^(\d+)\s+(.*)$/))
+        .filter(Boolean)
+        .map((m) => [Number(m[1]), path.basename(m[2])])
+    );
+    for (const pid of pids) {
+      const name = names.get(pid);
+      if (name && !SESSION_SKIP.has(name.replace(/^-/, ""))) {
+        cachedSession = { session: `${name}:${pid}`, label: `${name} pid ${pid}` };
+        break;
+      }
+    }
+  } catch {
+    // Sandboxed agent shells (e.g. WorkBuddy) cannot run ps: let the daemon resolve the caller
+    // from our parent pid instead of merging every such agent into "default".
+    cachedSession = { session: "default", label: "default", sessionPid: process.ppid };
+  }
+  return cachedSession;
 }
 
 async function ensureDaemonRunning() {
@@ -136,14 +201,18 @@ function printHelp() {
   console.log(`1act — Unified Computer Use & Browser Use runtime (cua_repl)
 
 Usage:
+  1act skill new --site <name>  Create a live skill; also link/install/publish/list/versions/rollback/pause/resume/run/test/logs/remove
+  1act docs                 Print the full cua API reference (read this first)
+  1act agents [install]     Show/install 1Act for your AI tools (PATH + skill in Claude/Codex/WorkBuddy…)
   1act js '<code>'          Execute JavaScript in the persistent cua_repl daemon
   1act js -                 Read JavaScript from stdin (great for multiline blocks)
   1act js --file <path>     Execute a JavaScript file in the persistent session
-  1act reset                Reset JS bindings without closing open tabs/apps (js_reset)
+  1act reset                Reset this agent's JS bindings without closing open tabs/apps (js_reset)
+  1act status               Show whether 1Act is busy, who holds it and who is queued
   1act turn-ended           Trigger turn_ended cleanup (PiP completion & optional tab cleanup)
   1act ext-reload           Hot-reload the connected 1Act Chrome Extension (safe idle reload)
   1act stop                 Stop background daemon and close managed browsers
-  1act mcp                  Run as an MCP stdio server (exposes \`js\`, \`js_reset\`, \`turn_ended\`)
+  1act mcp                  Run MCP stdio (JS tools + skills_list/describe/run)
   1act setup                Open the native macOS graphical Permission & Connection Wizard
   1act doctor               Check macOS permissions, 1Act.app signing, and Chrome Extension status
   1act demo                 Run a live visual demo (background browser + PiP thumbnail + virtual cursor)
@@ -291,6 +360,25 @@ async function main() {
     return;
   }
 
+  if (cmd === 'skill') {
+    const result = await skillCli(argv.slice(1), {unregister:async name=>{if(fs.existsSync(getSocketPath()))await sendDaemonRpc(getSocketPath(),'skill_unregister',{name});},run: async (name,args,options) => {
+      await ensureDaemonRunning();
+      const response=await sendDaemonRpc(getSocketPath(), 'skill_run', {name,args,...options,callerPids:callerProcessChain()});
+      if(!response.ok)throw new Error((response.error || 'Skill failed').split('\n')[0]);
+      return response.result;
+    }});
+    console.log(typeof result === 'string' ? result : JSON.stringify(result,null,2));
+    return;
+  }
+
+  if (cmd === "agents") {
+    const { installAgentIntegrations, agentIntegrationStatus } = await import("../src/agent-integration.mjs");
+    const rows = argv[1] === "install" ? installAgentIntegrations() : agentIntegrationStatus();
+    for (const r of rows) console.log(`${r.item.padEnd(20)} ${r.status}${r.path ? `  ${r.path}` : ""}`);
+    if (argv[1] !== "install") console.log("\nRun `1act agents install` to make 1Act discoverable by your AI tools.");
+    return;
+  }
+
   if (cmd === "mcp") {
     await runMcpServer();
     return;
@@ -298,6 +386,11 @@ async function main() {
 
   if (cmd === "prompt") {
     printAgentPrompt();
+    return;
+  }
+
+  if (cmd === "docs") {
+    console.log(CORE_DOCUMENTATION);
     return;
   }
 
@@ -327,6 +420,18 @@ async function main() {
 
   const sockPath = await ensureDaemonRunning();
 
+  if (cmd === "status") {
+    const res = await sendDaemonRpc(sockPath, "status");
+    if (jsonFlag) console.log(JSON.stringify(res, null, 2));
+    else {
+      const me = callerSession().session;
+      console.log(res.busy ? `busy: ${res.active.label} for ${Math.round(res.active.sinceMs / 1000)}s` : "idle");
+      for (const [i, w] of res.waiting.entries()) console.log(`  queued #${i + 1}: ${w.label} (${Math.round(w.sinceMs / 1000)}s)`);
+      console.log(`sessions: ${res.sessions.join(", ") || "(none)"}  (this caller: ${me})`);
+    }
+    return;
+  }
+
   if (cmd === "reset" || cmd === "js_reset") {
     const res = await sendDaemonRpc(sockPath, "js_reset");
     console.log(jsonFlag ? JSON.stringify(res, null, 2) : res.message);
@@ -334,7 +439,7 @@ async function main() {
   }
 
   if (cmd === "turn-ended" || cmd === "turn_ended") {
-    const closeUnmarkedTabs = argv.includes("--close-unmarked");
+    const closeUnmarkedTabs = !argv.includes("--keep-unmarked");
     const status = argv.includes("--cancelled") ? "cancelled" : "completed";
     const res = await sendDaemonRpc(sockPath, "turn_ended", { status, closeUnmarkedTabs });
     console.log(jsonFlag ? JSON.stringify(res, null, 2) : `turn_ended (${status}) processed.`);
@@ -400,17 +505,28 @@ async function main() {
       if (res.mac?.socketPath) {
         console.log(`  macOS Unix Socket:  ${res.mac.socketPath}`);
       }
-      console.log(`  macOS Accessibility:${res.mac?.accessibility ? " GRANTED" : ` MISSING (run "1act setup" or enable ${INSTALLED_APP_DIR} in System Settings -> Accessibility)`}`);
-      console.log(`  macOS Screen Rec:   ${res.mac?.screenRecording ? "GRANTED" : `MISSING (run "1act setup" or enable ${INSTALLED_APP_DIR} in System Settings -> Screen Recording)`}`);
+      console.log(`  macOS Accessibility:${res.mac?.accessibility ? " GRANTED" : ` MISSING (run "1act setup" or enable ${resolveMacAppBundle()} in System Settings -> Accessibility)`}`);
+      console.log(`  macOS Screen Rec:   ${res.mac?.screenRecording ? "GRANTED" : `MISSING (run "1act setup" or enable ${resolveMacAppBundle()} in System Settings -> Screen Recording)`}`);
     }
     console.log(`  IAB Chromium Binary:${res.browser?.executablePath ? ` ${res.browser.executablePath}` : " NOT FOUND"}`);
     console.log(
       `  Chrome Extension:   ${
         res.browser?.chromeExtensionConnected
           ? `CONNECTED (id=${res.browser.chromeExtensionInfo?.extensionId || "?"}, version=${res.browser.chromeExtensionInfo?.version || "?"}, bridge=${res.browser.chromeExtensionBridgeUrl})`
-          : `NOT CONNECTED (bridge=${res.browser?.chromeExtensionBridgeUrl} — fail-closed for "chrome" until loaded in chrome://extensions)`
+          : `${res.browser?.chromeExtensionReconnecting ? "RECONNECTING" : "NOT CONNECTED"} (bridge=${res.browser?.chromeExtensionBridgeUrl} — fail-closed for "chrome" until loaded in chrome://extensions)`
       }`
     );
+    if (res.browser?.chromeExtensionConnected) {
+      // Step 4 of setup: the per-extension "Allow User Scripts" toggle (page scripts / dynamic skills).
+      let us = null;
+      try {
+        const httpUrl = String(res.browser.chromeExtensionBridgeUrl || "").replace(/^ws/, "http");
+        const r = await fetch(httpUrl, { signal: AbortSignal.timeout(1500) });
+        us = (await r.json()).userScripts;
+      } catch {}
+      const id = res.browser.chromeExtensionInfo?.extensionId || "<id>";
+      console.log(`  Chrome User Scripts:${us == null ? " UNKNOWN" : us.available ? " ENABLED" : ` OFF (open chrome://extensions/?id=${id} and turn on "Allow User Scripts")`}`);
+    }
     const prof = res.browser?.chromeExtensionProfileCheck;
     if (prof) {
       if (prof.installed) {

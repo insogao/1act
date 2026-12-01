@@ -1,3 +1,4 @@
+import UserNotifications
 import Cocoa
 import Darwin
 import Foundation
@@ -9,6 +10,8 @@ struct LaunchConfig {
   var noHud: Bool = false
   var bridgeUrl: String? = nil
   var extensionDir: String? = nil
+  /// Explicit visual preview of the System Settings permission guide (`accessibility` | `screenRecording`).
+  var previewSettingsGuide: String? = nil
 
   static func defaultSocketPath() -> String {
     if let runtimeDir = ProcessInfo.processInfo.environment["ONEACT_RUNTIME_DIR"], !runtimeDir.isEmpty {
@@ -56,6 +59,11 @@ struct LaunchConfig {
           config.extensionDir = rawArgs[i + 1]
           i += 1
         }
+      case "--preview-settings-guide":
+        if i + 1 < rawArgs.count {
+          config.previewSettingsGuide = rawArgs[i + 1]
+          i += 1
+        }
       default:
         break
       }
@@ -67,10 +75,10 @@ struct LaunchConfig {
 }
 
 @MainActor
-final class OneActAppDelegate: NSObject, NSApplicationDelegate {
+final class OneActAppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelegate {
   let config: LaunchConfig
   let writer = StdoutWriter()
-  let pipStack = PIPStackController()
+  let pipStack = PIPHostRouter()
   let cursorWindow = ComputerUseCursorWindowController()
   let permissionWizard = PermissionWindowController()
   let engine = MacComputerUseEngine()
@@ -172,6 +180,11 @@ final class OneActAppDelegate: NSObject, NSApplicationDelegate {
         self?.socketServer?.stop()
       }
     )
+    // Background service: menu bar only. The Dock icon appears only while the setup window is open.
+    NSApp.setActivationPolicy(.regular)
+    permissionWizard.onWindowClosed = {
+      DispatchQueue.main.async { NSApp.setActivationPolicy(.accessory) }
+    }
     permissionWizard.showWindow(verifyImmediately: verifyImmediately)
   }
 
@@ -234,6 +247,13 @@ final class OneActAppDelegate: NSObject, NSApplicationDelegate {
     NSApp.terminate(nil)
   }
 
+  nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse, withCompletionHandler completionHandler: @escaping () -> Void) {
+    if let id = response.notification.request.content.userInfo["presentationId"] as? String {
+      DispatchQueue.main.async { self.pipStack.handleCardFocus(presentationId: id) }
+    }
+    completionHandler()
+  }
+
   func applicationDidFinishLaunching(_ notification: Notification) {
     engine.pipStack = pipStack
     engine.cursorWindow = cursorWindow
@@ -247,6 +267,19 @@ final class OneActAppDelegate: NSObject, NSApplicationDelegate {
       self.broadcastEvent("user_cancelled", data: ["reason": "esc"])
     }
 
+    permissionWizard.settingsGuide.onEvent = { [weak self] name, data in
+      if ProcessInfo.processInfo.environment["ONEACT_GUIDE_LOG"] != nil,
+         let json = try? JSONSerialization.data(withJSONObject: data),
+         let text = String(data: json, encoding: .utf8) {
+        fputs("[settings-guide] \(name) \(text)\n", stderr)
+      }
+      self?.broadcastEvent(name, data: data)
+    }
+
+    UNUserNotificationCenter.current().delegate = self
+    pipStack.onTakeoverDone = { [weak self] id in
+      self?.broadcastEvent("pip_focus", data: ["presentationId": id, "takeoverDone": true])
+    }
     pipStack.onFocusPresentation = { [weak self] presentationId in
       guard let self = self else { return }
       if presentationId.hasPrefix("app:") {
@@ -259,6 +292,11 @@ final class OneActAppDelegate: NSObject, NSApplicationDelegate {
     installSignalHandlers()
 
     if !config.useStdio {
+      // Like ego lite: on every launch, (re)link the bundled 1Act skill into installed agents.
+      AgentIntegration.setupOnStartup()
+    }
+
+    if !config.useStdio {
       setupMainMenu()
       setupStatusItem()
     }
@@ -269,7 +307,10 @@ final class OneActAppDelegate: NSObject, NSApplicationDelegate {
       startSocketServer()
     }
 
-    if config.showSetupOnLaunch {
+    if let raw = config.previewSettingsGuide, let pane = SystemSettingsGuide.Pane(rawValue: raw) {
+      openPermissionWizard()
+      permissionWizard.previewSettingsGuide(pane: pane)
+    } else if config.showSetupOnLaunch {
       openPermissionWizard()
     }
   }
@@ -440,6 +481,25 @@ final class OneActAppDelegate: NSObject, NSApplicationDelegate {
             base64: p.str("base64"),
             pid: p.int("pid").map { pid_t($0) }
           )
+        case "pip_takeover_complete":
+          pipStack.completeTakeover(presentationId: p.str("presentationId") ?? "default")
+        case "pip_takeover":
+          let presentationId = p.str("presentationId") ?? "default"
+          let message = p.str("message") ?? "需要你处理"
+          pipStack.requestTakeover(presentationId: presentationId, message: message)
+          let center = UNUserNotificationCenter.current()
+          center.getNotificationSettings { settings in
+            // Never present a system permission prompt during an agent task.
+            guard settings.authorizationStatus == .authorized || settings.authorizationStatus == .provisional else { return }
+            let content = UNMutableNotificationContent()
+            content.title = "1Act · 需要你"; content.body = message
+            content.userInfo = ["presentationId": presentationId]
+            center.add(UNNotificationRequest(identifier: presentationId, content: content, trigger: nil))
+          }
+        case "pip_frame":
+          if let id = p.str("presentationId"), let b64 = p.str("base64") {
+            pipStack.updateFrame(presentationId: id, base64: b64)
+          }
         case "pip_cursor":
           pipStack.updateCursor(
             presentationId: p.str("presentationId") ?? "default",
@@ -479,6 +539,8 @@ final class OneActAppDelegate: NSObject, NSApplicationDelegate {
     rpcQueue.async {
       do {
         let out: Any
+        // Which agent session sent this (the daemon tags every request); scopes app cards.
+        engine.currentSession = p.str("_session") ?? "default"
         switch req.method {
         case "ping":
           out = [
@@ -498,6 +560,17 @@ final class OneActAppDelegate: NSObject, NSApplicationDelegate {
           var perms = engine.checkPermissions()
           perms["socketPath"] = activeSocket
           out = perms
+        case "record_metadata":
+          out = try engine.recordingMetadata(appQuery: p.str("app") ?? "", elementIndex: p.int("elementIndex"))
+        case "record_start":
+          guard engine.actionRecorder == nil else { throw NSError(domain: "1ActRecording", code: 1, userInfo: [NSLocalizedDescriptionKey: "Recording already active"]) }
+          let recorder = ActionWindowRecorder()
+          out = try recorder.start(windowId: CGWindowID(p.int("windowId") ?? 0), path: p.str("path") ?? "")
+          engine.actionRecorder = recorder
+        case "record_stop":
+          guard let recorder = engine.actionRecorder else { throw NSError(domain: "1ActRecording", code: 1, userInfo: [NSLocalizedDescriptionKey: "No recording active"]) }
+          out = try recorder.stop()
+          engine.actionRecorder = nil
         case "list_apps":
           out = engine.listApps()
         case "launch_app":
@@ -618,7 +691,7 @@ struct OneActAppMain {
 
     let config = LaunchConfig.parse(arguments: args)
     let app = NSApplication.shared
-    app.setActivationPolicy(.regular)
+    app.setActivationPolicy(config.useStdio ? .regular : .accessory)
     let delegate = OneActAppDelegate(config: config)
     app.delegate = delegate
     app.run()

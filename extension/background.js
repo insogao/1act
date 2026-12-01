@@ -1,3 +1,8 @@
+import { TabLeases } from './tab-leases.js';
+import { skillRpc } from './skill-runtime.js';
+import { matchesSkillSite } from './skill-sites.js';
+import { createUserScripts } from "./user-scripts.js";
+import { runMedia } from "./media/registry.js";
 /**
  * 1Act MV3 Chrome Extension Background Service Worker.
  * - Connects to local 1Act WebSocket bridge (ws://127.0.0.1:18923) with alarm keepalive
@@ -11,6 +16,9 @@
  * - Debugger detach interruption detection (canceled_by_user)
  * - Safe idle hot-reload (`reload_extension`) & fast 500ms initial reconnect
  */
+import { resolveXMedia, downloadXMedia } from "./x-media.js";
+import { resolveTikTokMedia, downloadTikTokMedia } from "./tiktok-media.js";
+
 
 const BRIDGE_URL = "ws://127.0.0.1:18923";
 const GROUP_COLORS = ["grey", "blue", "red", "yellow", "green", "pink", "purple", "cyan", "orange"];
@@ -28,10 +36,53 @@ const attachedTabs = new Set(); // tabIds with chrome.debugger attached
 const managedGroupIds = new Set(); // Chrome group IDs created by 1Act
 const sessionGroupTitles = new Map(); // sessionId -> title
 const agentTabsBySession = new Map(); // sessionId -> Set<tabId>
-const tabLeases = new Map(); // tabId -> { sessionId, origin: "agent"|"user", marked?: "deliverable"|"handoff" }
+const leases = new TabLeases(chrome);
+const tabLeases = leases.map; // tabId -> { sessionId, origin: "agent"|"user", marked?: "deliverable"|"handoff" }
 const mutedByUs = new Set(); // tabIds muted by this extension
 const unseenFinalizedBadges = new Map(); // tabId -> "deliverable"|"handoff"
+void leases.ready.then(async()=>{
+  for(const [tabId,l] of tabLeases)if(l.origin==='agent'){
+    if(!agentTabsBySession.has(l.sessionId))agentTabsBySession.set(l.sessionId,new Set());
+    agentTabsBySession.get(l.sessionId).add(tabId);
+    const tab=await chrome.tabs.get(tabId).catch(()=>null);if(tab?.groupId>=0)managedGroupIds.add(tab.groupId);
+  }
+});
+const recordingTabs = new Set();
 const cursorWaiters = new Map(); // moveSequence -> { resolve, timer }
+
+// User-script requests use correlated events; only the daemon broker supplies replies.
+const userScriptReplies = new Map();
+const userScripts = createUserScripts(chrome, {
+  onAvailable: status => sendWsEvent("userscripts_available", status),
+  request: data => new Promise((resolve, reject) => {
+    if (!ws || ws.readyState !== WebSocket.OPEN) { reject(new Error("Skill broker disconnected")); return; }
+    const requestId = crypto.randomUUID();
+    const timer = setTimeout(() => { userScriptReplies.delete(requestId); reject(new Error("Skill broker timed out")); }, 15000);
+    userScriptReplies.set(requestId, { resolve, reject, timer });
+    sendWsEvent("skill_userscript_call", { ...data, requestId });
+  }),
+  evaluate: async (tabId, code, expectedUrl) => {
+    const { frameTree } = await cdpSend(tabId, "Page.getFrameTree");
+    if (frameTree.frame.url !== expectedUrl) throw new Error("Tab navigated before injection");
+    const { executionContextId } = await cdpSend(tabId, "Page.createIsolatedWorld", {
+      frameId: frameTree.frame.id, worldName: "1act-user-script-fallback", grantUniveralAccess: false,
+    });
+    const result = await cdpSend(tabId, "Runtime.evaluate", {
+      contextId: executionContextId,
+      expression: `(() => { if (location.href !== ${JSON.stringify(expectedUrl)}) throw new Error('Tab navigated before injection'); return (async () => {\n${code}\n})(); })()`,
+      awaitPromise: true, returnByValue: true,
+    });
+    if (result.exceptionDetails) throw new Error(result.exceptionDetails.text || "User script failed");
+    return result.result?.value;
+  },
+});
+chrome.runtime.onUserScriptMessage?.addListener((msg, sender, sendResponse) => {
+  userScripts.message(msg, sender).then(result => sendResponse({ ok: true, result }),
+    error => sendResponse({ ok: false, error: error.message }));
+  return true;
+});
+// Registrations survive worker suspension; reload/update clears them. Restore desired state.
+void userScripts.reconcile().catch(() => userScripts.watchAvailability());
 
 // Track observed tabs (active tab in a focused normal window)
 let focusedWindowId = chrome.windows.WINDOW_ID_NONE;
@@ -110,30 +161,41 @@ function randomColor() {
   return GROUP_COLORS[Math.floor(Math.random() * GROUP_COLORS.length)];
 }
 
+// Group label = one fixed brand mark + 2–4 characters + an arrow pointing at the tabs, so it never
+// reads as a tab itself and leaves the tab strip to the real tabs. Chrome group titles are text only
+// (no custom images), so the brand mark is a character.
+const GROUP_MARK = "✦";
+function groupTitle(name) {
+  const raw = String(name || DEFAULT_GROUP_TITLE).replace(/^[^\p{L}\p{N}]+/u, "").trim() || DEFAULT_GROUP_TITLE;
+  // Prefer the first CJK run (up to 4 chars), else the first word (up to 10 chars).
+  const cjk = raw.match(/[\u2E80-\u9FFF\uF900-\uFAFF\uAC00-\uD7AF\u3040-\u30FF]+/u)?.[0];
+  const short = cjk ? [...cjk].slice(0, 4).join("") : [...raw.split(/\s+/)[0]].slice(0, 10).join("");
+  return `${GROUP_MARK} ${short} ›`;
+}
+
+/** A session's tabs are grouped only once it has two or more: one tab needs no group label. */
 async function ensureAgentTabGroup(sessionId, tabId) {
   const existingSet = agentTabsBySession.get(sessionId) || new Set();
-  const title = sessionGroupTitles.get(sessionId) || DEFAULT_GROUP_TITLE;
-
-  // Check if any existing tab in this session already belongs to a managed group
+  const title = groupTitle(sessionGroupTitles.get(sessionId));
+  const tab = await chrome.tabs.get(tabId);
+  const siblings = [];
   for (const existingId of existingSet) {
     if (existingId === tabId) continue;
     try {
       const t = await chrome.tabs.get(existingId);
+      if (t.windowId !== tab.windowId || leases.map.get(existingId)?.marked === "handoff") continue;
       if (t.groupId !== chrome.tabGroups.TAB_GROUP_ID_NONE && managedGroupIds.has(t.groupId)) {
         await chrome.tabs.group({ groupId: t.groupId, tabIds: [tabId] });
         return t.groupId;
       }
+      siblings.push(existingId);
     } catch {
       existingSet.delete(existingId);
     }
   }
+  if (!siblings.length) return null; // first tab of the session: no group yet
 
-  // Create a new colored tab group in the tab's window
-  const tab = await chrome.tabs.get(tabId);
-  const groupId = await chrome.tabs.group({
-    createProperties: { windowId: tab.windowId },
-    tabIds: [tabId],
-  });
+  const groupId = await chrome.tabs.group({ createProperties: { windowId: tab.windowId }, tabIds: [...siblings, tabId] });
   managedGroupIds.add(groupId);
   await chrome.tabGroups.update(groupId, { color: randomColor(), title });
   return groupId;
@@ -150,11 +212,25 @@ async function setSessionGroupTitle(sessionId, title) {
       const t = await chrome.tabs.get(tid);
       if (t.groupId !== chrome.tabGroups.TAB_GROUP_ID_NONE && managedGroupIds.has(t.groupId) && !updatedGroups.has(t.groupId)) {
         updatedGroups.add(t.groupId);
-        await chrome.tabGroups.update(t.groupId, { title: clean });
+        await chrome.tabGroups.update(t.groupId, { title: groupTitle(clean) });
       }
     } catch {
       // ignore
     }
+  }
+}
+
+/** A tab the user must act on (login, captcha) leaves the group and sits right of the user's
+ *  current tab as a normal full-width tab, so it is easy to find. Not activated: the user (or a
+ *  click on the 1Act preview/notification) brings it up. */
+async function bringTabToUser(tabId) {
+  const tab = await chrome.tabs.get(tabId);
+  if (tab.groupId !== chrome.tabGroups.TAB_GROUP_ID_NONE) await chrome.tabs.ungroup(tabId).catch(() => {});
+  const [active] = await chrome.tabs.query({ windowId: tab.windowId, active: true });
+  if (active && active.id !== tabId) {
+    const fresh = await chrome.tabs.get(tabId);
+    const index = fresh.index < active.index ? active.index : active.index + 1;
+    await chrome.tabs.move(tabId, { index }).catch(() => {});
   }
 }
 
@@ -200,6 +276,7 @@ async function restoreMute(tabId) {
 
 // --- Simulated Cursor Control ---
 async function animateCursorOnTab(tabId, x, y, { pulseClick = false } = {}) {
+  if(recordingTabs.has(tabId)) return;
   const observed = await isTabObserved(tabId);
   if (!observed) return; // Zero-wait bypass for unobserved background tabs
 
@@ -257,7 +334,37 @@ async function findTargetWindowId() {
 }
 
 async function handleRpc(method, params = {}) {
+  await leases.ready;
+  const sessionId = params.sessionId || "default";
+  await leases.touch(sessionId, params.turnIdleMinutes);
+  if (params.providerTabId != null && !["claimTab", "getTabMeta", "getTabWindow"].includes(method)) {
+    leases.assert(Number(params.providerTabId), sessionId);
+  }
+  if (['skillOpenTab','skillCloseTab','skillTab','skillSave'].includes(method)) return skillRpc(method,params,{cdp:cdpSend});
+  if(method==='skillButtonSpecs'){await chrome.storage.local.set({skillButtonSpecs:params.specs});return {};}
+  if(method==='skillButtonResult'){const p=skillButtonPending.get(params.id);if(p){clearTimeout(p.timer);skillButtonPending.delete(params.id);p.reply(params.error?{ok:false,error:params.error}:{ok:true,result:params.result});}return {};}
   switch (method) {
+    case "userScriptsStatus": {
+      const status = await userScripts.status();
+      if (!status.available) void userScripts.watchAvailability();
+      return status;
+    }
+    case "userScriptsOpenSettings": {
+      const tab = await chrome.tabs.create({url: `chrome://extensions/?id=${chrome.runtime.id}`, active: false});
+      return {tabId: tab.id};
+    }
+    case "userScriptsRegister": return userScripts.register(params);
+    case "userScriptsUnregister": return userScripts.unregister(params);
+    case "userScriptsExecute": return userScripts.execute(params);
+    case "userScriptsReply": {
+      const pending = userScriptReplies.get(params.requestId);
+      if (!pending) throw new Error("Unknown user-script request");
+      clearTimeout(pending.timer); userScriptReplies.delete(params.requestId);
+      if (params.error) pending.reject(new Error(String(params.error)));
+      else pending.resolve(params.result);
+      return { ok: true };
+    }
+    case "touchSession": return {ok:true};
     case "ping":
       return { ok: true, extensionId: chrome.runtime.id, version: chrome.runtime.getManifest().version };
 
@@ -274,6 +381,7 @@ async function handleRpc(method, params = {}) {
           active: t.active,
           groupId: t.groupId,
           sessionControlled: Boolean(lease),
+          sessionId: lease?.sessionId || null,
           origin: lease?.origin || "user",
           marked: lease?.marked || null,
         };
@@ -295,11 +403,11 @@ async function handleRpc(method, params = {}) {
 
       if (!agentTabsBySession.has(sessionId)) agentTabsBySession.set(sessionId, new Set());
       agentTabsBySession.get(sessionId).add(tab.id);
-      tabLeases.set(tab.id, { sessionId, origin: "agent" });
+      await leases.create(tab.id, sessionId);
 
       await ensureAgentTabGroup(sessionId, tab.id).catch(() => {});
       await muteIfBackground(tab.id);
-      await ensureDebugger(tab.id);
+      // Debugger attachment is lazy: ownership must work on restricted pages.
       await sendFaviconBadge(tab.id, "active");
 
       return {
@@ -315,19 +423,10 @@ async function handleRpc(method, params = {}) {
       const tabId = Number(params.providerTabId);
       const sessionId = params.sessionId || "default";
       const tab = await chrome.tabs.get(tabId);
-      if ((tab.url || "").startsWith("chrome://") || (tab.url || "").startsWith("chrome-extension://")) {
-        throw new Error("Cannot control internal chrome:// pages.");
-      }
-      // Claim existing user tab WITHOUT moving it into an agent tab group
-      tabLeases.set(tabId, { sessionId, origin: "user" });
-      await ensureDebugger(tabId);
-      await sendFaviconBadge(tabId, "active");
+      const lease = await leases.claim(tabId, sessionId);
       return {
-        id: `chrome-tab-${tab.id}`,
-        providerTabId: tab.id,
-        windowId: tab.windowId,
-        title: tab.title || "",
-        url: tab.url || "",
+        id: `chrome-tab-${tab.id}`, providerTabId: tab.id, windowId: tab.windowId,
+        title: tab.title || "", url: tab.url || "", origin: lease.origin, marked: lease.marked || null,
       };
     }
 
@@ -336,6 +435,55 @@ async function handleRpc(method, params = {}) {
       return { ok: true };
     }
 
+    case "setRecordingCursor": {
+      const tabId=Number(params.providerTabId);
+      if(params.recording) {
+        recordingTabs.add(tabId);
+        await chrome.tabs.sendMessage(tabId,{type:'AGENT_CURSOR_STATE',state:{isVisible:false}}).catch(()=>{});
+      } else recordingTabs.delete(tabId);
+      return {ok:true};
+    }
+    case "selectRecordingTab": {
+      // Recording captures a whole window, i.e. whatever tab that window shows. Never switch the
+      // user's visible tab: if the agent tab shares a window with other tabs, move it into its own
+      // unfocused window (same size/position) and record that one.
+      const tab = await chrome.tabs.get(Number(params.providerTabId));
+      let window = await chrome.windows.get(tab.windowId, { populate: true });
+      if (window.state === 'minimized') throw new Error('Recording target is minimized; refusing restore');
+      let movedToOwnWindow = false;
+      if ((window.tabs || []).length > 1) {
+        const groupTitle = tab.groupId !== chrome.tabGroups.TAB_GROUP_ID_NONE
+          ? (await chrome.tabGroups.get(tab.groupId).catch(() => null))?.title : null;
+        window = await chrome.windows.create({
+          tabId: tab.id, focused: false, state: 'normal',
+          left: window.left, top: window.top, width: window.width, height: window.height,
+        });
+        movedToOwnWindow = true;
+        if (groupTitle) {
+          const groupId = await chrome.tabs.group({ tabIds: [tab.id], createProperties: { windowId: window.id } }).catch(() => null);
+          if (groupId != null) await chrome.tabGroups.update(groupId, { title: groupTitle }).catch(() => {});
+        }
+        window = await chrome.windows.get(window.id, { populate: true });
+      } else if (!tab.active) {
+        await chrome.tabs.update(tab.id, { active: true });
+      }
+      const fresh = await chrome.tabs.get(tab.id);
+      return {
+        ok: true, movedToOwnWindow, windowId: window.id,
+        bounds: { left: window.left, top: window.top, width: window.width, height: window.height },
+        title: fresh.title || '',
+      };
+    }
+    case "getTabWindow": {
+      const tab = await chrome.tabs.get(Number(params.providerTabId));
+      const window = await chrome.windows.get(tab.windowId, { populate: true });
+      const active = (window.tabs || []).find(t => t.active);
+      return {
+        windowId: window.id, state: window.state, focused: window.focused,
+        bounds: { left: window.left, top: window.top, width: window.width, height: window.height },
+        tabActive: Boolean(tab.active), activeTitle: active?.title || '', tabCount: (window.tabs || []).length,
+      };
+    }
     case "focusTab": {
       const tabId = Number(params.providerTabId);
       const tab = await chrome.tabs.get(tabId);
@@ -347,60 +495,56 @@ async function handleRpc(method, params = {}) {
     case "markTab": {
       const tabId = Number(params.providerTabId);
       const kind = params.kind; // "deliverable" | "handoff"
-      const lease = tabLeases.get(tabId);
-      if (lease) lease.marked = kind;
+      await leases.mark(tabId, sessionId, kind);
       return { ok: true };
     }
-
     case "closeTab": {
       const tabId = Number(params.providerTabId);
-      tabLeases.delete(tabId);
-      if (attachedTabs.has(tabId)) {
-        attachedTabs.delete(tabId);
-        await chrome.debugger.detach({ tabId }).catch(() => {});
-      }
-      await chrome.tabs.remove(tabId).catch(() => {});
-      return { ok: true };
+      await restoreMute(tabId);
+      if (attachedTabs.delete(tabId)) await chrome.debugger.detach({tabId}).catch(()=>{});
+      return leases.close(tabId, sessionId);
     }
-
     case "turnEnded": {
-      const sessionId = params.sessionId || "default";
-      const closedTabIds = [];
-      for (const [tabId, lease] of Array.from(tabLeases.entries())) {
-        if (lease.sessionId !== sessionId) continue;
-        await hideCursorOnTab(tabId);
-        await restoreMute(tabId);
-
-        if (lease.origin === "agent" && !lease.marked) {
-          // Close unmarked temporary agent tabs at turn end
-          if (attachedTabs.has(tabId)) {
-            attachedTabs.delete(tabId);
-            await chrome.debugger.detach({ tabId }).catch(() => {});
-          }
-          await chrome.tabs.remove(tabId).catch(() => {});
-          tabLeases.delete(tabId);
-          agentTabsBySession.get(sessionId)?.delete(tabId);
-          closedTabIds.push(tabId);
-        } else {
-          // Keep deliverable/handoff or claimed user tabs open; detach debugger & show badge if unseen
-          if (attachedTabs.has(tabId)) {
-            attachedTabs.delete(tabId);
-            await chrome.debugger.detach({ tabId }).catch(() => {});
-          }
-          const observed = await isTabObserved(tabId);
-          if (lease.marked && !observed) {
-            unseenFinalizedBadges.set(tabId, lease.marked);
-            await sendFaviconBadge(tabId, lease.marked);
-          } else {
-            await sendFaviconBadge(tabId, "clear");
-          }
-          if (lease.origin === "user") {
-            tabLeases.delete(tabId);
-          }
-        }
+      for (const [tabId,l] of tabLeases) if(l.sessionId===sessionId) {
+        await hideCursorOnTab(tabId); await restoreMute(tabId);
+        if(attachedTabs.delete(tabId))await chrome.debugger.detach({tabId}).catch(()=>{});
       }
-      return { ok: true, closedTabIds };
+      const result=await leases.end(sessionId);
+      for(const id of [...result.closedTabIds,...result.releasedTabIds])agentTabsBySession.get(sessionId)?.delete(id);
+      return result;
     }
+    case "requestUserTakeover": {
+      const tabId=Number(params.providerTabId), l=leases.assert(tabId,sessionId);
+      l.takeover={status:"pending",url:(await chrome.tabs.get(tabId)).url,reason:params.reason,message:params.message};
+      await leases.mark(tabId,sessionId,"handoff");
+      await bringTabToUser(tabId).catch(()=>{});await sendFaviconBadge(tabId,"handoff");
+      return l.takeover;
+    }
+    case "takeoverStatus": return leases.assert(Number(params.providerTabId),sessionId).takeover || {status:"cancelled"};
+    case "completeTakeover": {
+      const l=leases.assert(Number(params.providerTabId),sessionId);if(l.takeover)l.takeover.status="done";await leases.save();return {ok:true};
+    }
+
+    case "mediaResolve":
+      return runMedia('resolve', params.url);
+    case "mediaDownload":
+      return runMedia('download', params.url, { kinds: params.kinds, subdir: params.subdir });
+
+    case "tiktokMediaResolve":
+      return resolveTikTokMedia(params.url);
+
+    case "tiktokMediaDownload":
+      return downloadTikTokMedia(params.url);
+
+    case "xMediaResolve":
+      return resolveXMedia(params.url);
+
+    case "xMediaDownload":
+      return downloadXMedia(params.url, {
+        subdir: params.subdir || "1Act/X",
+        kinds: Array.isArray(params.kinds) ? params.kinds : null,
+        wait: params.wait !== false,
+      });
 
     case "cdp": {
       const tabId = Number(params.providerTabId);
@@ -418,16 +562,25 @@ async function handleRpc(method, params = {}) {
       const tabId = Number(params.providerTabId);
       const format = params.format || "jpeg";
       const quality = params.quality ?? 80;
+      // Live preview frames ask for a downscaled capture (maxWidth in CSS px) to keep them light.
+      let clip;
+      if (params.maxWidth) {
+        const m = await cdpSend(tabId, "Page.getLayoutMetrics", {});
+        const vp = m.cssVisualViewport || m.visualViewport;
+        const scale = vp?.clientWidth ? Math.min(1, Number(params.maxWidth) / vp.clientWidth) : 1;
+        if (scale < 1) clip = { x: vp.pageX, y: vp.pageY, width: vp.clientWidth, height: vp.clientHeight, scale };
+      }
       const res = await cdpSend(tabId, "Page.captureScreenshot", {
         format,
         ...(format === "jpeg" ? { quality } : {}),
+        ...(clip ? { clip, optimizeForSpeed: true } : {}),
       });
       return { data: res.data, format };
     }
 
     case "navigate": {
       const tabId = Number(params.providerTabId);
-      await cdpSend(tabId, "Page.navigate", { url: String(params.url) });
+      await chrome.tabs.update(tabId, { url: String(params.url) });
       // Wait briefly for navigation commit
       await new Promise((r) => setTimeout(r, 450));
       await sendFaviconBadge(tabId, "active");
@@ -437,7 +590,7 @@ async function handleRpc(method, params = {}) {
 
     case "getTabMeta": {
       const tab = await chrome.tabs.get(Number(params.providerTabId));
-      return { id: `chrome-tab-${tab.id}`, providerTabId: tab.id, title: tab.title || "", url: tab.url || "" };
+      return { id: `chrome-tab-${tab.id}`, providerTabId: tab.id, title: tab.title || "", url: tab.url || "", status: tab.status || "" };
     }
 
     default:
@@ -446,7 +599,28 @@ async function handleRpc(method, params = {}) {
 }
 
 // --- Chrome Event Listeners ---
-chrome.runtime.onMessage.addListener((msg) => {
+const skillButtonPending=new Map();
+chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+  if(msg?.type==='ONEACT_SKILL_SPECS'){chrome.storage.local.get('skillButtonSpecs').then(data=>sendResponse(data.skillButtonSpecs || []));return true;}
+  if(msg?.type==='ONEACT_SKILL_RUN'){
+    (async()=>{if(_sender.id!==chrome.runtime.id||_sender.frameId!==0)throw new Error('Invalid button sender');const specs=(await chrome.storage.local.get('skillButtonSpecs')).skillButtonSpecs || [];const spec=specs.find(s=>s.id===msg.specId);if(!spec||!matchesSkillSite(_sender.url,spec.match))throw new Error('Button unavailable');if(!ws || ws.readyState!==WebSocket.OPEN)throw new Error('1Act daemon is disconnected');const id=crypto.randomUUID();const timer=setTimeout(()=>{skillButtonPending.delete(id);sendResponse({ok:false,error:'Skill button timed out'});},125000);skillButtonPending.set(id,{reply:sendResponse,timer});sendWsEvent('skill_button',{id,skill:spec.skill,index:Number(spec.id.split('-').pop()),hash:spec.hash,pageUrl:_sender.url,args:msg.args});})().catch(e=>sendResponse({ok:false,error:e.message}));return true;
+  }
+  if (msg?.type === "ONEACT_TIKTOK_MEDIA_DOWNLOAD") {
+    if (_sender.id !== chrome.runtime.id || _sender.frameId !== 0 || !/^https:\/\/(www\.)?tiktok\.com\//.test(_sender.url || "")) {
+      sendResponse({ ok: false, error: "TikTok download requires a TikTok page." });
+      return;
+    }
+    downloadTikTokMedia(msg.url)
+      .then((result) => sendResponse({ ok: true, result }))
+      .catch((err) => sendResponse({ ok: false, error: err instanceof Error ? err.message : String(err) }));
+    return true;
+  }
+  if (msg?.type === "ONEACT_X_MEDIA_DOWNLOAD") {
+    downloadXMedia(msg.url)
+      .then((result) => sendResponse({ ok: true, result }))
+      .catch((err) => sendResponse({ ok: false, error: err instanceof Error ? err.message : String(err) }));
+    return true; // async response
+  }
   if (msg.type === "AGENT_CURSOR_ARRIVED") {
     const w = cursorWaiters.get(msg.moveSequence);
     if (w) {
@@ -469,6 +643,11 @@ chrome.tabs.onActivated.addListener(async ({ tabId }) => {
 });
 
 chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
+  const takeover=tabLeases.get(tabId)?.takeover;
+  const remainsLogin = changeInfo.url && /(?:login|signin|sign-in|auth|captcha|challenge)/i.test(new URL(changeInfo.url).pathname);
+  if(changeInfo.url && !remainsLogin && takeover?.status==='pending' && changeInfo.url!==takeover.url) {
+    takeover.status='done';void leases.save();sendWsEvent('user_takeover_done',{tabId,url:changeInfo.url});
+  }
   if (changeInfo.status === "complete" && tabLeases.has(tabId)) {
     sendFaviconBadge(tabId, "active");
   }
@@ -477,6 +656,7 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
 chrome.tabs.onRemoved.addListener((tabId) => {
   attachedTabs.delete(tabId);
   tabLeases.delete(tabId);
+  void leases.save();
   mutedByUs.delete(tabId);
   unseenFinalizedBadges.delete(tabId);
   for (const set of agentTabsBySession.values()) set.delete(tabId);
@@ -533,6 +713,7 @@ function connectBridge() {
     ws = new WebSocket(BRIDGE_URL);
     ws.onopen = () => {
       fastReconnectAttempts = 0;
+      void userScripts.status().then(status => {sendWsEvent("userscripts_status",status);if(!status.available)void userScripts.watchAvailability();});
       ws.send(
         JSON.stringify({
           event: "hello",
@@ -604,8 +785,25 @@ function scheduleReconnect() {
 }
 
 chrome.alarms.create("oneact-keepalive", { periodInMinutes: 0.4 });
+// One-time cleanup: older versions renamed a waiting tab's group to a long "⏸ 需要你：…" label that
+// squeezed the real tab. Tabs that need the user now sit outside any group, so ungroup those.
+(async () => {
+  for (const g of await chrome.tabGroups.query({}).catch(() => [])) {
+    if (!String(g.title || "").startsWith("⏸ 需要你")) continue;
+    const tabs = await chrome.tabs.query({ groupId: g.id }).catch(() => []);
+    if (tabs.length) await chrome.tabs.ungroup(tabs.map((t) => t.id)).catch(() => {});
+  }
+})();
+
+chrome.alarms.create("oneact-turn-idle",{periodInMinutes:0.5});
 chrome.alarms.onAlarm.addListener((alarm) => {
-  if (alarm.name === "oneact-keepalive") connectBridge();
+  if(alarm.name==="oneact-turn-idle") {
+    void leases.ready.then(async()=>{
+      const sessions=new Set([...tabLeases.values()].filter(l=>Date.now()-l.lastUsed>=l.idleMs).map(l=>l.sessionId));
+      for(const sessionId of sessions)await handleRpc('turnEnded',{sessionId});
+    }).catch(console.error);return;
+  }
+  if (alarm.name === "oneact-keepalive") { connectBridge(); void userScripts.reconcile().catch(() => userScripts.watchAvailability()); }
 });
 
 refreshObservedState();

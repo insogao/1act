@@ -20,14 +20,19 @@ final class PIPStackCard {
   var windowId: CGWindowID?
   var appIcon: NSImage?
   var aspectRatio: CGFloat = 16.0 / 10.0
+  var takeoverMessage: String?
   var completed: Bool = false
   var expireWorkItem: DispatchWorkItem?
+  /// True until the card has been laid out once, so it can "land" on top of the stack.
+  var needsEntrance = true
 
   let containerLayer = CALayer()
   let imageLayer = CALayer()
   let cursorLayer = CAShapeLayer()
   let cursorGlowLayer = CAShapeLayer()
   let scrimLayer = CALayer()
+  /// Darkens cards that are folded under the lead card so the stack reads as depth.
+  let depthDimLayer = CALayer()
   let completionIconLayer = CALayer()
   let checkmarkLayer = CAShapeLayer()
   let completionBadgeLayer = CAShapeLayer()
@@ -76,6 +81,10 @@ final class PIPStackCard {
     imageLayer.contentsGravity = .resize
     imageLayer.masksToBounds = true
     containerLayer.addSublayer(imageLayer)
+
+    depthDimLayer.backgroundColor = NSColor.black.cgColor
+    depthDimLayer.opacity = 0
+    containerLayer.addSublayer(depthDimLayer)
 
     // Glowing simulated cursor rendered cleanly inside the card
     cursorGlowLayer.path = CGPath(ellipseIn: CGRect(x: -10, y: -10, width: 20, height: 20), transform: nil)
@@ -131,6 +140,7 @@ final class PIPStackCard {
     CATransaction.begin()
     CATransaction.setDisableActions(true)
     imageLayer.frame = CGRect(origin: .zero, size: size)
+    depthDimLayer.frame = CGRect(origin: .zero, size: size)
     scrimLayer.frame = CGRect(origin: .zero, size: size)
     completionIconLayer.frame = CGRect(x: (size.width - 42) / 2, y: (size.height - 42) / 2, width: 42, height: 42)
     let badgePoint = CGPoint(x: size.width / 2 + 21, y: size.height / 2 - 17)
@@ -204,7 +214,7 @@ final class PIPStackCard {
     cursorGlowLayer.opacity = 0
     CATransaction.commit()
 
-    // Completion effect: 0.17 scrim fade (0.35s) -> icon (1.0s) -> white checkmark -> 30s auto-expire
+    // Completion effect: 0.17 scrim fade (0.35s) -> icon (1.0s) -> white checkmark -> short auto-expire
     let scrimAnim = CABasicAnimation(keyPath: "opacity")
     scrimAnim.fromValue = 0.0
     scrimAnim.toValue = 0.17
@@ -235,7 +245,7 @@ final class PIPStackCard {
       onExpire()
     }
     expireWorkItem = expire
-    DispatchQueue.main.asyncAfter(deadline: .now() + 30.0, execute: expire)
+    DispatchQueue.main.asyncAfter(deadline: .now() + PIPStackController.completionLingerSeconds, execute: expire)
   }
 }
 
@@ -355,6 +365,17 @@ final class PIPStackContentView: NSView {
     target: self,
     action: #selector(handleZoomButtonClicked)
   )
+  private lazy var takeoverButton: NSButton = {
+    let b = NSButton(title: "去处理", target: self, action: #selector(handleTakeover))
+    b.bezelStyle = .rounded; b.contentTintColor = .systemOrange; b.isHidden = true
+    return b
+  }()
+  private lazy var takeoverDoneButton: NSButton = {
+    let b = NSButton(title: "完成", target: self, action: #selector(handleTakeoverDone))
+    b.bezelStyle = .rounded; b.isHidden = true; return b
+  }()
+  @objc private func handleTakeover() { controller?.focusLeadCard() }
+  @objc private func handleTakeoverDone() { controller?.completeLeadTakeover() }
   private let targetBadgeView = PIPTargetBadgeView(frame: .zero)
 
   private var trackingArea: NSTrackingArea?
@@ -470,6 +491,8 @@ final class PIPStackContentView: NSView {
     targetBadgeView.alphaValue = 0
     targetBadgeView.isHidden = true
 
+    addSubview(takeoverButton)
+    addSubview(takeoverDoneButton)
     addSubview(focusButton)
     addSubview(hideButton)
     addSubview(zoomButton)
@@ -498,6 +521,12 @@ final class PIPStackContentView: NSView {
 
     // Two 22x22 pt buttons at top-right of lead card (8pt inset so the outer top-right corner rim stays easy to resize!)
     hideButton.frame = NSRect(x: leadRect.maxX - 30, y: leadRect.maxY - 30, width: 22, height: 22)
+    takeoverButton.frame = NSRect(x: leadRect.minX + 12, y: leadRect.midY - 12, width: 80, height: 28)
+    takeoverDoneButton.frame = NSRect(x: leadRect.minX + 96, y: leadRect.midY - 12, width: 64, height: 28)
+    takeoverButton.isHidden = controller?.leadNeedsTakeover != true
+    takeoverDoneButton.isHidden = takeoverButton.isHidden
+    takeoverButton.layer?.zPosition = 980
+    takeoverDoneButton.layer?.zPosition = 980
     focusButton.frame = NSRect(x: leadRect.maxX - 56, y: leadRect.maxY - 30, width: 22, height: 22)
     zoomButton.frame = NSRect(x: leadRect.maxX - 82, y: leadRect.maxY - 30, width: 22, height: 22)
     zoomButton.toolTip = (controller?.maxDisplaySize ?? 200) < 300 ? "Enlarge preview" : "Reduce preview"
@@ -536,14 +565,14 @@ final class PIPStackContentView: NSView {
       focusButton.animator().alphaValue = visible ? 1.0 : 0.0
       hideButton.animator().alphaValue = visible ? 1.0 : 0.0
       zoomButton.animator().alphaValue = visible ? 1.0 : 0.0
-      targetBadgeView.animator().alphaValue = visible ? 1.0 : 0.0
+      targetBadgeView.animator().alphaValue = (visible || controller?.leadNeedsTakeover == true) ? 1.0 : 0.0
     }, completionHandler: { [weak self] in
       DispatchQueue.main.async {
         guard let self = self, !self.controlsVisible else { return }
         self.focusButton.isHidden = true
         self.hideButton.isHidden = true
         self.zoomButton.isHidden = true
-        self.targetBadgeView.isHidden = true
+        self.targetBadgeView.isHidden = self.controller?.leadNeedsTakeover != true
       }
     })
   }
@@ -566,7 +595,7 @@ final class PIPStackContentView: NSView {
 
   private func isOverHoverButton(at pt: CGPoint) -> Bool {
     guard controlsVisible else { return false }
-    return hideButton.frame.contains(pt) || focusButton.frame.contains(pt) || zoomButton.frame.contains(pt)
+    return (!takeoverButton.isHidden && (takeoverButton.frame.contains(pt) || takeoverDoneButton.frame.contains(pt))) || hideButton.frame.contains(pt) || focusButton.frame.contains(pt) || zoomButton.frame.contains(pt)
   }
 
   /// Four invisible 14x14 pt corner resize rects on the lead card (exact sky.node constant!)
@@ -687,6 +716,30 @@ final class PIPStackController: NSObject {
   private static let maxSizeKey = "1act.pipMaxDisplaySize"
   private let maxStackCards = 5
 
+  /// How long a completed card keeps its last frame + green check before disappearing.
+  nonisolated static let completionLingerSeconds: Double = envSeconds("ONEACT_PIP_COMPLETION_LINGER_SECONDS", default: 6)
+  /// Fallback when the agent never calls `turn_ended`: an app card with no new action for this
+  /// long is marked completed (check mark), then expires. A later action re-opens it. 0 disables.
+  static let idleCompleteSeconds: Double = envSeconds("ONEACT_PIP_IDLE_COMPLETE_SECONDS", default: 45)
+  private var idleWorkItems: [String: DispatchWorkItem] = [:]
+
+  nonisolated private static func envSeconds(_ key: String, default value: Double) -> Double {
+    if let raw = ProcessInfo.processInfo.environment[key], let v = Double(raw), v >= 0 { return v }
+    return value
+  }
+
+  private func scheduleIdleCompletion(_ presentationId: String) {
+    idleWorkItems[presentationId]?.cancel()
+    guard Self.idleCompleteSeconds > 0 else { return }
+    let item = DispatchWorkItem { [weak self] in
+      guard let self, let card = self.cardsById[presentationId], !card.completed, card.takeoverMessage == nil else { return }
+      self.idleWorkItems[presentationId] = nil
+      self.completePresentation(presentationId: presentationId)
+    }
+    idleWorkItems[presentationId] = item
+    DispatchQueue.main.asyncAfter(deadline: .now() + Self.idleCompleteSeconds, execute: item)
+  }
+
   private var panel: NSPanel?
   private var contentView: PIPStackContentView?
   private var cardsById: [String: PIPStackCard] = [:]
@@ -709,11 +762,58 @@ final class PIPStackController: NSObject {
   private(set) var alwaysHide: Bool = false
   private(set) var leadCardFrame: CGRect = .zero
 
+  var onTakeoverDone: ((String) -> Void)?
+  var leadNeedsTakeover: Bool { leadPresentationId.flatMap { cardsById[$0]?.takeoverMessage } != nil }
+
+  func requestTakeover(presentationId: String, message: String) {
+    guard let card = cardsById[presentationId] else { return }
+    idleWorkItems[presentationId]?.cancel()
+    card.expireWorkItem?.cancel(); card.completed = false; card.takeoverMessage = message
+    card.title = message
+    card.containerLayer.borderColor = NSColor.systemOrange.cgColor
+    card.containerLayer.borderWidth = 3
+    promoteToLead(presentationId); layoutStack()
+  }
+  func completeLeadTakeover() {
+    guard let id = leadPresentationId else { return }
+    completeTakeover(presentationId: id, notify: true)
+  }
+  func completeTakeover(presentationId id: String, notify: Bool = false) {
+    guard let card = cardsById[id] else { return }
+    card.takeoverMessage = nil; card.containerLayer.borderWidth = 1
+    if notify { onTakeoverDone?(id) }; layoutStack()
+  }
+
   var onFocusPresentation: ((String) -> Void)?
   var onCancelByEsc: (() -> Void)?
 
   var leadPresentationId: String? {
     presentationOrder.first
+  }
+
+  /// Global mode: show bottom-right of the screen without any host window (see PIPHostRouter).
+  var globalFloating = false
+  private var globalPositioned = false
+
+  /// Per-host routing (PIPHostRouter): which presentations this host's stack owns.
+  func owns(_ presentationId: String) -> Bool { cardsById[presentationId] != nil }
+  var isEmpty: Bool { presentationOrder.isEmpty }
+  var hostPid: pid_t? { externalHost?.pid }
+  var hostIsFrontmost: Bool {
+    guard let pid = externalHost?.pid else { return hostWindow != nil }
+    return NSWorkspace.shared.frontmostApplication?.processIdentifier == pid
+  }
+  /// "Hide for all sessions" from this stack's menu applies to every host's stack.
+  var onHideAllRequested: (() -> Void)?
+
+  /// Release everything when the router drops this stack (its host app quit).
+  func tearDown() {
+    for id in presentationOrder { idleWorkItems.removeValue(forKey: id)?.cancel(); removeCardInternal(id) }
+    presentationOrder.removeAll()
+    hostTimer?.invalidate(); hostTimer = nil
+    if let o = hostObserver { NSWorkspace.shared.notificationCenter.removeObserver(o); hostObserver = nil }
+    hidePanelOnly()
+    panel = nil; contentView = nil
   }
 
   override init() {
@@ -746,11 +846,15 @@ final class PIPStackController: NSObject {
   }
 
   func autoAttachHost(candidatePids: [pid_t]) -> Bool {
-    guard hostWindow == nil, !explicitExternalHost else { return true }
+    guard hostWindow == nil else { return true }
     guard let caller = candidatePids.compactMap({ NSRunningApplication(processIdentifier: $0) }).first(where: {
       $0.activationPolicy == .regular && $0.bundleIdentifier != Bundle.main.bundleIdentifier
-    }), let appId = caller.bundleIdentifier,
-    let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]],
+    }), let appId = caller.bundleIdentifier else { return false }
+    // An explicit host choice applies to callers from that host app only. A call from a
+    // different GUI host (e.g. Claude after T3 attached explicitly) must follow its own caller,
+    // otherwise one stale explicit attach pins every later agent's preview to the wrong app.
+    if explicitExternalHost, let current = externalHost, current.pid == caller.processIdentifier { return true }
+    guard let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]],
     let info = windows.first(where: {
       guard ($0[kCGWindowOwnerPID as String] as? Int32) == caller.processIdentifier,
             ($0[kCGWindowLayer as String] as? Int) == 0,
@@ -860,6 +964,8 @@ final class PIPStackController: NSObject {
       card.updateImage(cgImage)
     }
 
+    if mode == "app" { scheduleIdleCompletion(presentationId) }
+
     if mode == "app", let targetPid = pid {
       if card.windowId != windowId { stopAppStream(presentationId: presentationId) }
       card.windowId = windowId
@@ -872,6 +978,18 @@ final class PIPStackController: NSObject {
     }
   }
 
+  /// Live frame for an existing card (browser live preview). Unlike upsert it never reorders the
+  /// stack, reopens a completed card, or touches the title, so frames from several tabs don't fight.
+  func updateFrame(presentationId: String, base64: String) {
+    guard !alwaysHide, let card = cardsById[presentationId], !card.completed,
+          let data = Data(base64Encoded: base64),
+          let src = CGImageSourceCreateWithData(data as CFData, nil),
+          let cgImage = CGImageSourceCreateImageAtIndex(src, 0, nil) else { return }
+    let oldAspect = card.aspectRatio
+    card.updateImage(cgImage)
+    if abs(card.aspectRatio - oldAspect) > 0.01 { layoutStack() }
+  }
+
   func updateCursor(presentationId: String, nx: Double, ny: Double, click: Bool) {
     guard !hiddenByUser && !alwaysHide else { return }
     guard let card = cardsById[presentationId] else { return }
@@ -879,6 +997,8 @@ final class PIPStackController: NSObject {
   }
 
   func completePresentation(presentationId: String) {
+    guard cardsById[presentationId]?.takeoverMessage == nil else { return }
+    idleWorkItems.removeValue(forKey: presentationId)?.cancel()
     guard let card = cardsById[presentationId] else { return }
     stopAppStream(presentationId: presentationId)
     card.showCompletionEffect { [weak self] in
@@ -889,6 +1009,7 @@ final class PIPStackController: NSObject {
   }
 
   func removePresentation(presentationId: String) {
+    idleWorkItems.removeValue(forKey: presentationId)?.cancel()
     removeCardInternal(presentationId)
     presentationOrder.removeAll { $0 == presentationId }
     if presentationOrder.isEmpty {
@@ -965,7 +1086,9 @@ final class PIPStackController: NSObject {
       promoteToLead(presentationId)
       layoutStack()
     } else {
-      // Front/lead card click -> focus underlying Chrome tab / IAB / macOS app WITHOUT pausing AI!
+      // A click (not a drag: drags past 4 pt never reach here) on the lead card is the user's
+      // explicit gesture to see the real window, like the Focus button. Earlier raises during
+      // tasks were attributed to Codex's own CUA, not to this click (see investigation doc).
       handleCardFocus(presentationId: presentationId)
     }
   }
@@ -988,7 +1111,7 @@ final class PIPStackController: NSObject {
   }
 
   @objc private func menuHideAll() {
-    hideAll()
+    if let all = onHideAllRequested { all() } else { hideAll() }
   }
 
   // MARK: Internals
@@ -1004,7 +1127,7 @@ final class PIPStackController: NSObject {
     captureByPresentationId[presentationId] = cap
     cap.startStreaming(pid: pid, windowId: windowId) { [weak self] cgImage, _ in
       DispatchQueue.main.async {
-        guard let self = self, let card = self.cardsById[presentationId], !card.completed else { return }
+        guard let self = self, let card = self.cardsById[presentationId], !card.completed, card.takeoverMessage == nil else { return }
         card.updateImage(cgImage)
       }
     }
@@ -1061,7 +1184,7 @@ final class PIPStackController: NSObject {
     let leadH: CGFloat = aspect >= 1.0 ? (maxDisplaySize / aspect).rounded() : maxDisplaySize
 
     let extraCards = max(0, presentationOrder.count - 1)
-    let stackOffsetY: CGFloat = 10.0
+    let stackOffsetY: CGFloat = 12.0
     let pad: CGFloat = 14.0
     let totalW = leadW + pad * 2
     let totalH = leadH + CGFloat(extraCards) * stackOffsetY + pad * 2
@@ -1078,21 +1201,42 @@ final class PIPStackController: NSObject {
     let leadRect = CGRect(x: pad, y: pad, width: leadW, height: leadH)
     self.leadCardFrame = leadRect
 
-    CATransaction.begin()
-    CATransaction.setAnimationDuration(0.18)
+    // Older presentations fold under the lead card: smaller, peeking out above it, alternately tilted
+    // and dimmed, like a stack of pressed-down cards. A new lead card lands on top of the stack.
+    let timing = CAMediaTimingFunction(controlPoints: 0.22, 1.0, 0.36, 1.0)
     for (idx, id) in presentationOrder.enumerated() {
       guard let card = cardsById[id] else { continue }
       let scale = pow(0.94, CGFloat(idx))
       let w = leadW * scale
       let h = leadH * scale
-      let x = pad + (leadW - w) / 2.0
-      let y = pad + CGFloat(idx) * stackOffsetY + (leadH - h)
-      card.containerLayer.zPosition = CGFloat(100 - idx)
-      card.containerLayer.frame = CGRect(x: x, y: y, width: w, height: h)
-      card.containerLayer.opacity = idx == 0 ? 1.0 : max(0.55, 1.0 - Float(idx) * 0.14)
+      let center = CGPoint(x: pad + leadW / 2.0, y: pad + CGFloat(idx) * stackOffsetY + leadH - h / 2.0)
+      let angle: CGFloat = idx == 0 ? 0 : (idx % 2 == 1 ? -1 : 1) * min(2.0 + CGFloat(idx) * 0.8, 4.5) * .pi / 180
+      let opacity: Float = idx == 0 ? 1.0 : max(0.5, 0.92 - Float(idx - 1) * 0.16)
+      let layer = card.containerLayer
+      layer.zPosition = CGFloat(100 - idx)
+
+      if card.needsEntrance {
+        card.needsEntrance = false
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        layer.bounds = CGRect(x: 0, y: 0, width: w, height: h)
+        layer.position = CGPoint(x: center.x, y: center.y - 10)
+        layer.transform = CATransform3DMakeScale(1.06, 1.06, 1)
+        layer.opacity = 0
+        CATransaction.commit()
+      }
+
+      CATransaction.begin()
+      CATransaction.setAnimationDuration(idx == 0 ? 0.30 : 0.42)
+      CATransaction.setAnimationTimingFunction(timing)
+      layer.bounds = CGRect(x: 0, y: 0, width: w, height: h)
+      layer.position = center
+      layer.transform = CATransform3DMakeRotation(angle, 0, 0, 1)
+      layer.opacity = opacity
+      card.depthDimLayer.opacity = idx == 0 ? 0 : min(0.45, 0.22 + Float(idx - 1) * 0.12)
+      CATransaction.commit()
       card.layoutSublayers(size: CGSize(width: w, height: h))
     }
-    CATransaction.commit()
 
     cv.layoutHoverControls(leadRect: leadRect, badgeText: leadCard.badgeText)
   }
@@ -1115,6 +1259,13 @@ final class PIPStackController: NSObject {
       panel.order(.above, relativeTo: host.windowNumber)
     } else if externalHost != nil {
       refreshHostVisibility()
+    } else if globalFloating, let panel = panel {
+      // Product decision: one preview for all agents, bottom-right of the screen, above other
+      // windows while any agent is working; it disappears when the work completes.
+      if !globalPositioned { positionBottomRight(); globalPositioned = true }
+      panel.level = .floating
+      panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
+      panel.orderFrontRegardless()
     } else {
       // No registered host means no desktop-global overlay.
       panel?.orderOut(nil)

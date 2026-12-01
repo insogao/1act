@@ -33,6 +33,8 @@ private final class PermissionCardView: NSView {
   private let descriptionLabel = NSTextField(wrappingLabelWithString: "")
 
   private let bottomActionRow = NSStackView()
+  /// The secondary button (restart) is only offered when the controller says it would help.
+  var secondaryWanted = false
   private let bottomPrimaryButton = NSButton(title: "", target: nil, action: nil)
   private let bottomSecondaryButton = NSButton(title: "", target: nil, action: nil)
 
@@ -292,7 +294,7 @@ private final class PermissionCardView: NSView {
       } else {
         primaryButton.title = pendingActionTitle
         primaryButton.isEnabled = true
-        if hasTopSecondaryButton { secondaryButton.isHidden = false }
+        if hasTopSecondaryButton { secondaryButton.isHidden = !secondaryWanted }
       }
       bannerBox.isHidden = true
 
@@ -315,7 +317,7 @@ private final class PermissionCardView: NSView {
       } else {
         primaryButton.title = pendingActionTitle
         primaryButton.isEnabled = true
-        if hasTopSecondaryButton { secondaryButton.isHidden = false }
+        if hasTopSecondaryButton { secondaryButton.isHidden = !secondaryWanted }
       }
       showBanner(text: message, tint: .systemBlue, bgAlpha: 0.09, borderAlpha: 0.35)
 
@@ -376,7 +378,7 @@ private final class PermissionCardView: NSView {
       } else {
         primaryButton.title = "重试"
         primaryButton.isEnabled = true
-        if hasTopSecondaryButton { secondaryButton.isHidden = false }
+        if hasTopSecondaryButton { secondaryButton.isHidden = !secondaryWanted }
       }
       showBanner(text: message, tint: .systemRed, bgAlpha: 0.10, borderAlpha: 0.45)
     }
@@ -390,13 +392,16 @@ private final class PermissionCardView: NSView {
 final class PermissionWindowController: NSObject, NSWindowDelegate {
   private var window: NSWindow?
   private let progressPill = NSView()
-  private let progressLabel = NSTextField(labelWithString: "0 / 3 已就绪")
+  private let progressLabel = NSTextField(labelWithString: "0 / 4 已就绪")
 
   private var accessibilityCard: PermissionCardView?
   private var screenCard: PermissionCardView?
   private var chromeCard: PermissionCardView?
+  private var userScriptsCard: PermissionCardView?
+  private var userScriptsAvailable = false
 
   private var pollTimer: Timer?
+  let settingsGuide = SystemSettingsGuide()
   private var bridgeUrl: String = "http://127.0.0.1:18923"
   private var extensionDir: String = Bundle.main.resourceURL?.appendingPathComponent("extension").path ?? ""
   private var socketPath: String = ""
@@ -407,6 +412,10 @@ final class PermissionWindowController: NSObject, NSWindowDelegate {
   private var chromeInProgress = false
   private var chromeSkippedForAI = false
   private var chromeCopyCount = 0
+
+  private var footerRestartButton: NSButton?
+  /// Launch time of this process, to detect a newer 1Act build installed on disk.
+  private let processLaunchDate = NSRunningApplication.current.launchDate ?? Date()
 
   private var axExplicitlyFailed = false
   private var screenExplicitlyFailed = false
@@ -499,7 +508,7 @@ final class PermissionWindowController: NSObject, NSWindowDelegate {
 
   private func buildWindow() {
     let win = NSWindow(
-      contentRect: NSRect(x: 0, y: 0, width: 536, height: 600),
+      contentRect: NSRect(x: 0, y: 0, width: 536, height: 710),
       styleMask: [.titled, .closable, .miniaturizable],
       backing: .buffered,
       defer: false
@@ -507,10 +516,10 @@ final class PermissionWindowController: NSObject, NSWindowDelegate {
     win.title = "1Act 权限与连接设置"
     win.isReleasedWhenClosed = false
     win.delegate = self
-    win.minSize = NSSize(width: 536, height: 590)
-    win.maxSize = NSSize(width: 536, height: 680)
+    win.minSize = NSSize(width: 536, height: 700)
+    win.maxSize = NSSize(width: 536, height: 800)
 
-    let root = NSView(frame: NSRect(x: 0, y: 0, width: 536, height: 600))
+    let root = NSView(frame: NSRect(x: 0, y: 0, width: 536, height: 710))
     win.contentView = root
 
     // MARK: Header
@@ -609,7 +618,7 @@ final class PermissionWindowController: NSObject, NSWindowDelegate {
 
     let card3 = PermissionCardView(
       title: "3. Chrome 浏览器扩展（Browser Use · 支持热更新）",
-      description: "连接真实 Chrome（Tab 分组、动态指针、不抢焦点）；完成 1–2 步后可直接让 AI 自动安装，或手动加载",
+      description: "连接真实 Chrome（Tab 分组、动态指针、不抢焦点）；完成 1–2 步后可让 AI 一次装好第 3、4 步，或手动加载",
       pendingActionTitle: "",
       grantedActionTitle: "已连接",
       pendingStatusText: "待连接",
@@ -631,7 +640,18 @@ final class PermissionWindowController: NSObject, NSWindowDelegate {
     screenCard = card2
     chromeCard = card3
 
-    for card in [card1, card2, card3] {
+    let card4 = PermissionCardView(
+      title: "4. Chrome: Allow User Scripts",
+      description: "在 1Act 扩展详情页手动开启「Allow User Scripts」，开启后自动恢复页面脚本。",
+      pendingActionTitle: "打开详情页",
+      grantedActionTitle: "查看详情页",
+      pendingStatusText: "待开启",
+      grantedStatusText: "已开启 ✓",
+      onPrimaryAction: { [weak self] in self?.handleUserScriptsSetup() }
+    )
+    userScriptsCard = card4
+
+    for card in [card1, card2, card3, card4] {
       cardsStack.addArrangedSubview(card)
       card.widthAnchor.constraint(equalTo: cardsStack.widthAnchor).isActive = true
     }
@@ -655,6 +675,8 @@ final class PermissionWindowController: NSObject, NSWindowDelegate {
     let restartBtn = NSButton(title: "重启 1Act", target: self, action: #selector(handleRestartButton))
     restartBtn.bezelStyle = .rounded
     restartBtn.toolTip = "重启 1Act 软件以刷新系统权限（无需重启电脑）"
+    restartBtn.isHidden = true // shown only when a restart would actually help (see updateRestartVisibility)
+    footerRestartButton = restartBtn
 
     let doneBtn = NSButton(title: "关闭", target: self, action: #selector(handleDoneButton))
     doneBtn.bezelStyle = .rounded
@@ -707,8 +729,23 @@ final class PermissionWindowController: NSObject, NSWindowDelegate {
     pollTimer = nil
   }
 
+  /// The app leaves the Dock again when the setup window closes (menu-bar-only background service).
+  var onWindowClosed: (() -> Void)?
+
   func windowWillClose(_ notification: Notification) {
     stopPolling()
+    settingsGuide.dismiss()
+    onWindowClosed?()
+  }
+
+  /// Explicit preview of the System Settings guide (used by `--preview-settings-guide`).
+  /// Runs even when the permission is already granted so the visuals can be reviewed.
+  func previewSettingsGuide(pane: SystemSettingsGuide.Pane) {
+    showWindow()
+    let card = (pane == .accessibility) ? accessibilityCard : screenCard
+    DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
+      self?.settingsGuide.present(pane: pane, from: card, preview: true)
+    }
   }
 
   func windowDidDeminiaturize(_ notification: Notification) {
@@ -725,6 +762,9 @@ final class PermissionWindowController: NSObject, NSWindowDelegate {
     if screenGranted && !screenCaptureValidated && screenValidationError == nil && screenValidationTask == nil && hasVisibleWindow {
       validateScreenCapture()
     }
+
+    if axGranted { settingsGuide.permissionGranted(.accessibility) }
+    if screenGranted { settingsGuide.permissionGranted(.screenRecording) }
 
     // Card 1: Accessibility
     if axGranted {
@@ -749,6 +789,10 @@ final class PermissionWindowController: NSObject, NSWindowDelegate {
     }
 
     // Card 2: Screen Recording
+    let screenRestartHelps = !(screenGranted && screenCaptureValidated)
+      && (screenOpenedSystemSettings || screenExplicitlyFailed || forceShowFailures || screenValidationError != nil)
+    screenCard?.secondaryWanted = screenRestartHelps
+    updateRestartVisibility(screenRestartHelps: screenRestartHelps)
     if screenGranted && screenCaptureValidated {
       screenInProgress = false
       screenExplicitlyFailed = false
@@ -773,6 +817,8 @@ final class PermissionWindowController: NSObject, NSWindowDelegate {
     } else {
       screenCard?.applyState(.pending)
     }
+
+    userScriptsCard?.applyState(userScriptsAvailable ? .granted : .pending)
 
     // Card 3: Chrome Extension
     applyChromeCardState(status: lastBridgeStatus, forceShowFailure: forceShowFailures)
@@ -840,25 +886,25 @@ final class PermissionWindowController: NSObject, NSWindowDelegate {
 
   private func updateProgressBadge(axGranted: Bool, screenGranted: Bool, chromeConnected: Bool) {
     let coreReady = (axGranted ? 1 : 0) + (screenGranted ? 1 : 0)
-    let readyCount = coreReady + (chromeConnected ? 1 : 0)
+    let readyCount = coreReady + (chromeConnected ? 1 : 0) + (userScriptsAvailable ? 1 : 0)
 
-    if readyCount == 3 {
-      progressLabel.stringValue = "3 / 3 全部就绪 ✓"
+    if readyCount == 4 {
+      progressLabel.stringValue = "4 / 4 全部就绪 ✓"
       progressLabel.textColor = .systemGreen
       progressPill.layer?.backgroundColor = NSColor.systemGreen.withAlphaComponent(0.14).cgColor
       progressPill.layer?.borderColor = NSColor.systemGreen.withAlphaComponent(0.55).cgColor
     } else if axGranted && screenGranted && chromeSkippedForAI {
-      progressLabel.stringValue = "2 / 3 · 等待扩展连接"
+      progressLabel.stringValue = "2 / 4 · 等待扩展连接"
       progressLabel.textColor = .secondaryLabelColor
       progressPill.layer?.backgroundColor = NSColor.quaternaryLabelColor.cgColor
       progressPill.layer?.borderColor = NSColor.separatorColor.cgColor
     } else if chromeSkippedForAI {
-      progressLabel.stringValue = "\(coreReady) / 3 · 等待扩展连接"
+      progressLabel.stringValue = "\(coreReady) / 4 · 等待扩展连接"
       progressLabel.textColor = .systemOrange
       progressPill.layer?.backgroundColor = NSColor.systemOrange.withAlphaComponent(0.12).cgColor
       progressPill.layer?.borderColor = NSColor.systemOrange.withAlphaComponent(0.45).cgColor
     } else {
-      progressLabel.stringValue = "\(readyCount) / 3 已就绪"
+      progressLabel.stringValue = "\(readyCount) / 4 已就绪"
       progressLabel.textColor = .systemOrange
       progressPill.layer?.backgroundColor = NSColor.systemOrange.withAlphaComponent(0.12).cgColor
       progressPill.layer?.borderColor = NSColor.systemOrange.withAlphaComponent(0.45).cgColor
@@ -875,6 +921,8 @@ final class PermissionWindowController: NSObject, NSWindowDelegate {
     req.timeoutInterval = 0.65
 
     let task = probeSession.dataTask(with: req) { [weak self] data, response, error in
+      let object = data.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+      let scriptsAvailable = (object?["userScripts"] as? [String: Any])?["available"] as? Bool ?? false
       let status: ExtensionBridgeStatus
       if error != nil || (response as? HTTPURLResponse)?.statusCode != 200 {
         status = .bridgeUnreachable
@@ -890,6 +938,8 @@ final class PermissionWindowController: NSObject, NSWindowDelegate {
         guard let self = self else { return }
         self.bridgeProbeInFlight = false
         self.lastBridgeStatus = status
+        self.userScriptsAvailable = status == .connected && scriptsAvailable
+        self.userScriptsCard?.applyState(self.userScriptsAvailable ? .granted : .pending)
 
         if failIfBridgeUnreachable && !self.chromeSkippedForAI && status == .bridgeUnreachable {
           self.chromeInProgress = false
@@ -909,16 +959,35 @@ final class PermissionWindowController: NSObject, NSWindowDelegate {
 
   // MARK: Card & Footer Actions
 
+  private func handleUserScriptsSetup() {
+    guard let base = URL(string: bridgeUrl),
+          let url = URL(string: "/user-scripts/setup", relativeTo: base) else { return }
+    var request = URLRequest(url: url)
+    request.httpMethod = "POST"
+    request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+    request.httpBody = Data("{}".utf8)
+    request.timeoutInterval = 5
+    probeSession.dataTask(with: request) { [weak self] _, response, error in
+      Task { @MainActor [weak self] in
+        guard let self = self else { return }
+        if error != nil || (response as? HTTPURLResponse)?.statusCode != 200 {
+          self.userScriptsCard?.applyState(.failed("请先连接 Chrome 扩展，再打开详情页。"))
+        } else {
+          self.userScriptsCard?.applyState(.inProgress(status: "等待开启…", message: "详情页已在 Chrome 后台打开。请手动切换到该页并开启 Allow User Scripts。"))
+        }
+      }
+    }.resume()
+  }
+
   private func handleRequestAccessibility() {
     axExplicitlyFailed = false
     axInProgress = true
 
-    let options = ["AXTrustedCheckOptionPrompt": true] as CFDictionary
+    // Register 1Act in the Accessibility list (no-op prompt if already trusted), then open the
+    // pane with the guided transition and the draggable 1Act accessory.
+    let options = ["AXTrustedCheckOptionPrompt": false] as CFDictionary
     _ = AXIsProcessTrustedWithOptions(options)
-
-    if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
-      NSWorkspace.shared.open(url)
-    }
+    settingsGuide.present(pane: .accessibility, from: accessibilityCard)
 
     refreshAllStates(forceShowFailures: false, triggerBridgeProbe: false)
   }
@@ -943,9 +1012,7 @@ final class PermissionWindowController: NSObject, NSWindowDelegate {
     // Only jump to System Settings on retry (after the native prompt was already attempted)
     if alreadyAttempted {
       screenOpenedSystemSettings = true
-      if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") {
-        NSWorkspace.shared.open(url)
-      }
+      settingsGuide.present(pane: .screenRecording, from: screenCard)
     }
 
     refreshAllStates(forceShowFailures: false, triggerBridgeProbe: false)
@@ -968,12 +1035,21 @@ final class PermissionWindowController: NSObject, NSWindowDelegate {
   }
 
   private func handleCopyAIPromptAndSkip() {
+    let cli = (NSHomeDirectory() as NSString).appendingPathComponent(".1act/bin/1act")
     let prompt = """
-    请使用已授权的 1Act Computer Use 能力（CLI 为 1act）在后台帮我安装 1Act Chrome 浏览器扩展。不要切换到前台操作，无法完成时请报告失败：
-    1. 打开 Google Chrome 并前往 chrome://extensions
-    2. 确认右上角「开发者模式（Developer mode）」已开启
-    3. 点击「加载未打包的扩展程序（Load unpacked）」，选择目录：\(extensionDir)
-    4. 安装完成后运行 `1act doctor` 确认 Chrome Extension 显示 CONNECTED。
+    请使用已授权的 1Act Computer Use 能力，在后台帮我安装 1Act Chrome 浏览器扩展，并开启它的「Allow User Scripts」。
+    1Act 命令：\(cli)（下文记作 1act；用 `1act js '<代码>'` 执行，首次调用会打印 API 说明）。
+    规则：只用 1Act 操作，不要使用你自带的 Computer Use 或浏览器工具；不要用 open 命令打开网址（Chrome 会跳到前台）；不要激活 Chrome。做不到就停下，告诉我卡在哪一步。
+
+    0. 运行 `1act doctor`。如果 Chrome Extension 显示 CONNECTED 且 Chrome User Scripts 显示 ENABLED，说明全部装好，直接结束；如果只差 User Scripts，直接跳到第 6 步。如果 Chrome 没有运行，请我手动打开 Chrome 后再继续。
+    1. 用 `let c = await cua.getApp("Google Chrome")` 读取界面结构，在我当前使用的 Chrome 窗口里点击地址栏（Address and search bar / 地址和搜索栏），粘贴 chrome://extensions 并按 Return。
+    2. 如果「开发者模式（Developer mode）」开关没有打开，点击打开它。
+    3. 点击「加载未打包的扩展程序（Load unpacked）」。在弹出的文件选择框里按 super+shift+g，粘贴下面的目录，按 Return，再点击「选择（Select）」：
+       \(extensionDir)
+    4. 如果列表里已经有另一个「1Act Browser Bridge」，不要删除它，报告给我。
+    5. 再次运行 `1act doctor`，确认 Chrome Extension 显示 CONNECTED，并记下它的 id。
+    6. 在同一个 Chrome 标签页的地址栏粘贴 chrome://extensions/?id=<上一步的 id> 并按 Return，打开 1Act Browser Bridge 详情页；找到「Allow User Scripts / 允许用户脚本」开关，如果是关闭的就点击打开。
+    7. 运行 `1act doctor`，确认 Chrome User Scripts 显示 ENABLED，最后运行 `1act turn-ended`。
     """
 
     let pb = NSPasteboard.general
@@ -1021,6 +1097,26 @@ final class PermissionWindowController: NSObject, NSWindowDelegate {
 
   @objc private func handleVerifyAll() {
     refreshAllStates(forceShowFailures: true, triggerBridgeProbe: true)
+  }
+
+  /// macOS applies a newly granted Screen Recording permission only after the app relaunches, and a
+  /// rebuilt 1Act only takes effect after a relaunch. Offer the footer restart in exactly those cases.
+  private func updateRestartVisibility(screenRestartHelps: Bool) {
+    guard let button = footerRestartButton else { return }
+    let updatedOnDisk: Bool = {
+      guard let exe = Bundle.main.executableURL,
+            let modified = (try? FileManager.default.attributesOfItem(atPath: exe.path))?[.modificationDate] as? Date
+      else { return false }
+      return modified > processLaunchDate.addingTimeInterval(2)
+    }()
+    if updatedOnDisk {
+      button.title = "重启以更新 1Act"
+      button.toolTip = "已安装新版本 1Act，重启后生效"
+    } else {
+      button.title = "重启 1Act"
+      button.toolTip = "重启 1Act 软件使录屏权限生效（无需重启电脑）"
+    }
+    button.isHidden = !(screenRestartHelps || updatedOnDisk)
   }
 
   @objc private func handleRestartButton() {

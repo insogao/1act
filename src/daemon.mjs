@@ -1,10 +1,35 @@
+import { browserSession } from './chrome-extension-bridge.mjs';
+import { skillNativeOptions } from './skill-native.mjs';
+import { UserSkills } from './user-skills.mjs';
+import { connectSkillBridge } from './skill-bridge.mjs';
 import fs from "node:fs";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { BrowserRuntime } from "./browser-runtime.mjs";
 import { MacComputerUseClient } from "./mac-client.mjs";
+import { BusyError, BusyLock } from "./busy-lock.mjs";
 import { CuaReplEngine } from "./repl-engine.mjs";
+import { execFileSync } from "node:child_process";
+import { callerProcessChain } from "./presentation-host.mjs";
+
+// Same rule as the CLI's callerSession(): nearest ancestor that is not a shell or Node wrapper.
+// Used when the CLI could not run ps itself (sandboxed agent shells).
+const SESSION_SKIP = new Set(["sh", "bash", "zsh", "fish", "dash", "ksh", "tcsh", "login", "env", "node", "timeout", "sudo", "script", "xargs", "npx", "npm", "1act", "sandbox-cli", "sandbox-exec"]);
+const sessionByPid = new Map();
+function resolveSessionFromPid(startPid) {
+  if (sessionByPid.has(startPid)) return sessionByPid.get(startPid);
+  let found = null;
+  try {
+    for (const pid of callerProcessChain(startPid)) {
+      const name = path.basename(execFileSync("/bin/ps", ["-o", "comm=", "-p", String(pid)], { encoding: "utf8", timeout: 1000 }).trim()).replace(/^-/, "");
+      if (name && !SESSION_SKIP.has(name)) { found = `${name}:${pid}`; break; }
+    }
+  } catch {}
+  if (sessionByPid.size > 500) sessionByPid.clear();
+  sessionByPid.set(startPid, found);
+  return found;
+}
 
 export function getRuntimeDir() {
   return process.env.ONEACT_RUNTIME_DIR || path.join(os.homedir(), ".1act", "runtime");
@@ -29,12 +54,40 @@ export async function startDaemon({ runtimeDir = getRuntimeDir() } = {}) {
 
   const macClient = new MacComputerUseClient({ runtimeDir });
   const browserRuntime = new BrowserRuntime({ hudClient: macClient });
-  const repl = new CuaReplEngine({
-    macClient,
-    browserRuntime,
-    runtimeDir,
-    surfaces: { computer: true, browser: true },
-  });
+  const userSkills = new UserSkills({runtimeDir,...skillNativeOptions(macClient,browserRuntime,runtimeDir), call: async (method,args) => {
+    await browserRuntime.assertChromeExtensionConnected();
+    return browserRuntime.extensionBridge.call(method,args,{timeoutMs:180_000});
+  }});
+  const skillBridge=connectSkillBridge(browserRuntime.extensionBridge,userSkills);
+  // One JS binding scope per calling agent so two agents never overwrite each other's `tab`
+  // variables. The CLI derives the session from the calling agent process (or ONEACT_SESSION).
+  const sessionIdleMs = Number(process.env.ONEACT_SESSION_IDLE_MS || 2 * 60 * 60 * 1000);
+  const sessions = new Map();
+  const replFor = (key = "default") => {
+    const now = Date.now();
+    for (const [k, s] of sessions) if (k !== key && now - s.lastUsed > sessionIdleMs) sessions.delete(k);
+    let s = sessions.get(key);
+    if (!s) {
+      s = {
+        repl: new CuaReplEngine({ macClient, browserRuntime, runtimeDir, surfaces: { computer: true, browser: true } }),
+        lastUsed: now,
+      };
+      sessions.set(key, s);
+    }
+    s.lastUsed = now;
+    return s.repl;
+  };
+  const lock = new BusyLock();
+  const turnIdleMs = Math.max(1, Number(process.env.ONEACT_TURN_IDLE_MINUTES || 10)) * 60000;
+  const turnCalls = new Map();
+  const turnSweep = setInterval(async()=>{
+    if(lock.status().busy)return;
+    for(const [session,last] of turnCalls)if(Date.now()-last>=turnIdleMs){
+      const release=await lock.acquire({session,label:'idle turn cleanup'});
+      try{await browserSession.run(session,()=>browserRuntime.handleTurnEnded());turnCalls.delete(session);}catch{}finally{release();}
+    }
+  },30000);turnSweep.unref();
+  const defaultQueueTimeoutMs = Number(process.env.ONEACT_QUEUE_TIMEOUT_MS || 180_000);
 
   const idleTimeoutMs = Number(process.env.ONEACT_IDLE_TIMEOUT_MS || 30 * 60 * 1000);
   let idleTimer = null;
@@ -55,6 +108,7 @@ export async function startDaemon({ runtimeDir = getRuntimeDir() } = {}) {
     if (shuttingDown) return;
     shuttingDown = true;
     if (idleTimer) clearTimeout(idleTimer);
+    clearInterval(turnSweep);
     try {
       server?.close();
     } catch {
@@ -72,19 +126,12 @@ export async function startDaemon({ runtimeDir = getRuntimeDir() } = {}) {
     process.exit(exitCode);
   };
 
-  // Serialize REPL calls so concurrent CLI invocations don't interleave outputs
-  let queue = Promise.resolve();
-  const enqueue = (fn) => {
-    const next = queue.then(fn, fn);
-    queue = next.then(
-      () => {},
-      () => {}
-    );
-    return next;
-  };
-
   server = net.createServer((socket) => {
     let buffer = "";
+    let markGone;
+    const gone = new Promise((resolve) => (markGone = resolve));
+    socket.on("close", () => markGone());
+    socket.on("error", () => markGone());
     socket.on("data", (chunk) => {
       buffer += chunk.toString("utf8");
       let idx;
@@ -102,26 +149,61 @@ export async function startDaemon({ runtimeDir = getRuntimeDir() } = {}) {
         }
 
         resetIdleTimer();
-        enqueue(async () => {
+        let session = String(req.params?.session || "default");
+        if (session === "default" && Number.isInteger(req.params?.sessionPid)) session = resolveSessionFromPid(req.params.sessionPid) || session;
+        if (process.env.ONEACT_DEBUG_HOST) fs.appendFileSync(process.env.ONEACT_DEBUG_HOST, JSON.stringify({ t: Date.now(), method: req.method, session, sessionPid: req.params?.sessionPid, callerPids: req.params?.callerPids }) + "\n");
+        const label = String(req.params?.label || session);
+        turnCalls.set(session,Date.now());
+        if (req.method === "status") {
+          socket.write(JSON.stringify({ id: req.id, ok: true, ...lock.status(), sessions: [...sessions.keys()] }) + "\n");
+          continue;
+        }
+        (async () => {
+          let release = null;
           try {
+            if (req.method !== "ping" && req.method !== "stop") {
+              release = await lock.acquire(
+                { session, label },
+                {
+                  queueTimeoutMs: Number(req.params?.queueTimeoutMs ?? defaultQueueTimeoutMs),
+                  gone,
+                  onQueued: (info) => socket.write(JSON.stringify({ id: req.id, event: "queued", ...info }) + "\n"),
+                }
+              );
+              if (release.waitedMs > 0 && req.method === "js") {
+                socket.write(JSON.stringify({ id: req.id, event: "started", waitedMs: release.waitedMs }) + "\n");
+              }
+            }
+            // Best-effort activity heartbeat for idle turn-end cleanup. Never block a request on it:
+            // an older extension (before reload) does not know this RPC, and ext_reload must still work.
+            if (browserRuntime.extensionBridge.isConnected) {
+              browserRuntime.extensionBridge.call("touchSession", { sessionId: session }).catch(() => {});
+            }
             let result;
             switch (req.method) {
               case "ping":
                 result = { ok: true, pid: process.pid, runtimeDir };
                 break;
+              case "skill_unregister":
+                userSkills.queueUnregister(req.params.name);await skillBridge.flush();result={ok:true,queued:!browserRuntime.extensionBridge.isConnected};break;
+              case "skill_run": {
+                const controller=new AbortController();gone.then(()=>controller.abort());
+                result = {ok:true,result:await userSkills.run(req.params.name, req.params.args || {},{session,signal:controller.signal,version:req.params.version,callerPids:req.params.callerPids})};
+                break;
+              }
               case "js":
                 await macClient.clearCancelled();
                 if (Array.isArray(req.params?.callerPids)) await macClient.autoAttachHost(req.params.callerPids);
-                result = await repl.evalJs(String(req.params?.code ?? ""), {
+                result = await browserSession.run(session, () => replFor(session).evalJs(String(req.params?.code ?? ""), {
                   timeoutMs: req.params?.timeoutMs ?? 120_000,
-                });
+                }));
                 break;
               case "js_reset":
-                result = repl.reset();
+                result = replFor(session).reset();
                 break;
               case "turn_ended":
-                await browserRuntime.handleTurnEnded({ closeUnmarked: Boolean(req.params?.closeUnmarkedTabs), status: req.params?.status || "completed" });
-                await macClient.turnEnded({ status: req.params?.status || "completed" });
+                await browserSession.run(session, () => browserRuntime.handleTurnEnded({ closeUnmarked: req.params?.closeUnmarkedTabs ?? true, status: req.params?.status || "completed" }));
+                await browserSession.run(session, () => macClient.turnEnded({ status: req.params?.status || "completed" }));
                 result = { ok: true };
                 break;
               case "ext_reload": {
@@ -161,7 +243,7 @@ export async function startDaemon({ runtimeDir = getRuntimeDir() } = {}) {
                 } catch (err) {
                   macError = err.message;
                 }
-                const browserAvail = await browserRuntime.checkAvailability();
+                const browserAvail = await browserRuntime.checkAvailability({probeMs: 4000});
                 result = {
                   ok: true,
                   daemonPid: process.pid,
@@ -185,11 +267,14 @@ export async function startDaemon({ runtimeDir = getRuntimeDir() } = {}) {
               JSON.stringify({
                 id: req.id,
                 ok: false,
-                error: err instanceof Error ? err.stack || err.message : String(err),
+                error: err instanceof BusyError ? err.message : err instanceof Error ? err.stack || err.message : String(err),
+                ...(err instanceof BusyError ? { busy: err.busy } : {}),
               }) + "\n"
             );
+          } finally {
+            release?.();
           }
-        });
+        })();
       }
     });
   });

@@ -1,0 +1,8 @@
+{
+  "enabled": {
+    "universal": "{\"__DEFAULT_SCOPE__\": {\"webapp.video-detail\": {\"statusCode\": 0, \"itemInfo\": {\"itemStruct\": {\"id\": \"6718335390845095173\", \"author\": {\"uniqueId\": \"creator\", \"downloadSetting\": 0}, \"video\": {\"downloadAddr\": \"https://v16.tiktokcdn.com/download.mp4\", \"playAddr\": \"https://v16.tiktokcdn.com/play.mp4\"}}}}}}"
+  },
+  "disabled": {
+    "universal": "{\"__DEFAULT_SCOPE__\": {\"webapp.video-detail\": {\"statusCode\": 0, \"itemInfo\": {\"itemStruct\": {\"id\": \"6718335390845095173\", \"author\": {\"uniqueId\": \"creator\", \"downloadSetting\": 3}, \"video\": {\"downloadAddr\": \"https://v16.tiktokcdn.com/download.mp4\", \"playAddr\": \"https://v16.tiktokcdn.com/play.mp4\"}}}}}}"
+  }
+}

@@ -1,0 +1,6 @@
+{
+ "name":"bluesky-image","version":"1.0.0","summary":"Download one image from one public Bluesky post","description":"Uses the public AppView API without login. Choose a single image by index.",
+ "entry":"main.mjs","params":{"type":"object","properties":{"url":{"type":"string"},"index":{"type":"number"}},"required":["url"],"additionalProperties":false},"returns":{"type":"object"},
+ "sites":["https://bsky.app/*"],"permissions":["media","download","fetch:https://public.api.bsky.app","fetch:https://cdn.bsky.app"],
+ "ui":{"buttons":[{"match":"https://bsky.app/*","container":"article","anchor":"a[href*='/post/']","label":"Save image (1Act)","operation":"run","args":{"url":{"attribute":"href"}}}]}
+}
